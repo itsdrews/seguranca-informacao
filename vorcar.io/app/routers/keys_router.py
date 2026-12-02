@@ -1,22 +1,27 @@
 """
-keys.py tem como objetico de depósito e busca de chave pública.
+keys_router.py: depósito e busca de chaves públicas.
 
-Ela possui como comportamentos:
-    - Depósito da pré-chave (Receptor);
-    - Busca da chave disponível (Emissor);
+    - Cadastro (TOFU): o primeiro a registrar um nome deposita as DUAS chaves
+      públicas (ECDH para sigilo e ECDSA para autenticação);
+    - Troca de chaves: só o próprio dono, autenticado por token;
+    - Busca: exige token; quem pede é identificado pelo token.
 """
 
 from __future__ import annotations
-import asyncio
+
 import base64
-from database import get_db
 import hashlib
-from fastapi import APIRouter, HTTPException, Depends, Header
-from pydantic import BaseModel
-from models.user_public_key_model import UserPublicKeyModel
-from schemas import PublicKeyPayload
+
+from Crypto.PublicKey import ECC
+from fastapi import APIRouter, Depends, HTTPException, Path
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+
+from database import get_db
+from models.user_public_key_model import UserPublicKeyModel
+from routers.auth_router import get_current_user, get_optional_user
 from routers.websockets_router import manager
+from schemas import PublicKeyPayload
 
 router = APIRouter(prefix="/keys", tags=["keys"])
 
@@ -25,62 +30,106 @@ def _fp(data: bytes) -> str:
   h = hashlib.sha256(data).hexdigest()[:16]
   return ":".join(h[i:i + 4] for i in range(0, 16, 4))
 
+
+def _b64(data: bytes) -> str:
+  return base64.b64encode(data).decode("ascii")
+
+
+def _decode_p256_public_key(value: str, field: str) -> bytes:
+  """Decodifica o base64 e garante que é uma chave PÚBLICA P-256 (DER/SPKI)."""
+  try:
+    raw = base64.b64decode(value, validate=True)
+    key = ECC.import_key(raw)
+  except Exception:
+    raise HTTPException(status_code=400, detail=f"{field} inválida")
+  if key.has_private() or key.curve != "NIST P-256":
+    raise HTTPException(
+        status_code=400, detail=f"{field} deve ser uma chave pública P-256"
+    )
+  return raw
+
+
 @router.get("/", status_code=200)
-def list_public_keys(db: Session = Depends(get_db)):
+def list_public_keys(
+    db: Session = Depends(get_db),
+    _user: str = Depends(get_current_user),
+):
   """Retorna a lista de IDs de todos os usuários que possuem chave depositada."""
   records = db.query(UserPublicKeyModel).all()
   return {"users": [r.user_id for r in records]}
 
+
 @router.post("/{user_id}", status_code=201)
 async def deposit_public_key(
-    user_id: str, payload: PublicKeyPayload, db: Session = Depends(get_db)
+    payload: PublicKeyPayload,
+    user_id: str = Path(min_length=1, max_length=30),
+    db: Session = Depends(get_db),
+    current_user: str | None = Depends(get_optional_user),
 ):
-  try:
-    raw = base64.b64decode(payload.public_key)
-  except Exception:
-    raise HTTPException(
-        status_code=400, detail="public_key inválida (base64 malformado)"
-    )
-
-  record_prev = (
-      db.query(UserPublicKeyModel)
-      .filter(UserPublicKeyModel.user_id == user_id)
-      .first()
+  raw = _decode_p256_public_key(payload.public_key, "public_key")
+  raw_sign = (
+      _decode_p256_public_key(payload.sign_public_key, "sign_public_key")
+      if payload.sign_public_key
+      else None
   )
-  if record_prev is None:
-    situacao = "NOVA chave (primeiro cadastro)"
-  elif record_prev.public_key == raw:
-    situacao = "mesma chave já cadastrada (re-sincronização)"
-  else:
-    situacao = ("⚠️ CHAVE SUBSTITUÍDA! fp anterior "
-                f"{_fp(record_prev.public_key)} -> sessões antigas ficam inválidas")
 
-  # Log detalhado no terminal
-  print("\n" + "=" * 60)
-  print(f"📥 [DEPÓSITO DE CHAVE] Usuário: '{user_id}'")
-  print(f" ├─ Situação           : {situacao}")
-  print(f" ├─ Fingerprint        : {_fp(raw)}")
-  print(" ├─ O servidor guarda APENAS a chave pública (não vê o segredo ECDH)")
-  print(f" ├─ Tamanho do Payload : {len(raw)} bytes")
-  print(f" ├─ Conteúdo (Base64)  : {payload.public_key}")
-  print(f" └─ Conteúdo (Hex Raw) : {raw.hex()}")
-  print("=" * 60 + "\n")
-
-  # Salva ou atualiza a chave no banco SQLite
   record = (
       db.query(UserPublicKeyModel)
       .filter(UserPublicKeyModel.user_id == user_id)
       .first()
   )
-  if record:
-    record.public_key = raw
-  else:
-    record = UserPublicKeyModel(user_id=user_id, public_key=raw)
+
+  if record is None:
+    # PRIMEIRO CADASTRO (TOFU): aberto, mas exige as duas chaves
+    if raw_sign is None:
+      raise HTTPException(
+          status_code=400, detail="sign_public_key é obrigatória no cadastro"
+      )
+    situacao = "NOVA identidade (primeiro cadastro)"
+    record = UserPublicKeyModel(
+        user_id=user_id, public_key=raw, sign_public_key=raw_sign
+    )
     db.add(record)
+  else:
+    # NOME JÁ EXISTE: só o dono autenticado pode trocar as chaves
+    if current_user is None:
+      raise HTTPException(
+          status_code=409,
+          detail="Usuário já cadastrado. Autentique-se para alterar as chaves.",
+      )
+    if current_user != user_id:
+      raise HTTPException(
+          status_code=403, detail="Você só pode alterar as suas próprias chaves."
+      )
+    if record.public_key == raw and (
+        raw_sign is None or record.sign_public_key == raw_sign
+    ):
+      situacao = "mesmas chaves (re-sincronização)"
+    else:
+      situacao = ("⚠️ CHAVES SUBSTITUÍDAS PELO PRÓPRIO DONO! fp ECDH anterior "
+                  f"{_fp(record.public_key)} -> sessões antigas ficam inválidas")
+    record.public_key = raw
+    if raw_sign is not None:
+      record.sign_public_key = raw_sign
 
-  db.commit()
+  try:
+    db.commit()
+  except IntegrityError:
+    db.rollback()
+    raise HTTPException(
+        status_code=409, detail="Usuário cadastrado por outra requisição."
+    )
 
-  # NOTIFICA OS CLIENTES QUE UMA NOVA CHAVE FOI DEPOSITADA
+  print("\n" + "=" * 60)
+  print(f"📥 [DEPÓSITO DE CHAVES] Usuário: '{user_id}'")
+  print(f" ├─ Situação            : {situacao}")
+  print(f" ├─ Autenticado como    : {current_user or '(sem token: cadastro inicial)'}")
+  print(f" ├─ ECDH  fingerprint   : {_fp(raw)}")
+  if raw_sign is not None:
+    print(f" ├─ ECDSA fingerprint   : {_fp(raw_sign)}")
+  print(" └─ O servidor guarda APENAS chaves públicas")
+  print("=" * 60 + "\n")
+
   await manager.broadcast_event({
       "type": "KEY_DEPOSITED",
       "user_id": user_id,
@@ -93,7 +142,7 @@ async def deposit_public_key(
 def get_public_key(
     user_id: str,
     db: Session = Depends(get_db),
-    x_requester: str | None = Header(default=None),
+    requester: str = Depends(get_current_user),
 ):
   record = (
       db.query(UserPublicKeyModel)
@@ -106,16 +155,13 @@ def get_public_key(
         detail="Nenhuma chave pública depositada para esse usuário",
     )
 
-  b64_key = base64.b64encode(record.public_key).decode("ascii")
-
-  # Log detalhado no terminal
   print("\n" + "=" * 60)
-  print(f"🔍 [DISTRIBUIÇÃO DE CHAVE] '{x_requester or '?'}' solicitou a chave pública de '{user_id}'")
-  print(f" ├─ Finalidade         : '{x_requester or '?'}' fará ECDH local para derivar a sessão {x_requester or '?'}<->{user_id}")
-  print(f" ├─ Fingerprint        : {_fp(record.public_key)}")
-  print(f" ├─ Tamanho do Payload : {len(record.public_key)} bytes")
-  print(f" ├─ Conteúdo (Base64)  : {b64_key}")
-  print(f" └─ Conteúdo (Hex Raw) : {record.public_key.hex()}")
+  print(f"🔍 [DISTRIBUIÇÃO DE CHAVE] '{requester}' (via token) solicitou a chave de '{user_id}'")
+  print(f" ├─ Finalidade  : '{requester}' fará ECDH local para derivar a sessão {requester}<->{user_id}")
+  print(f" └─ Fingerprint : {_fp(record.public_key)}")
   print("=" * 60 + "\n")
 
-  return PublicKeyPayload(public_key=b64_key)
+  return PublicKeyPayload(
+      public_key=_b64(record.public_key),
+      sign_public_key=_b64(record.sign_public_key) if record.sign_public_key else None,
+  )

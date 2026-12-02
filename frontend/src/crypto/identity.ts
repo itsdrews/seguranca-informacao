@@ -1,11 +1,50 @@
-import { exportPublicKey } from "./ecdh";
-import { getPublicKey } from "../services/api";
-import { generateKeyPair, type ECDHKeyPair } from "./ecdh";
-import { registerPublicKey } from "../services/api";
+import { exportPublicKey, generateKeyPair, type ECDHKeyPair } from "./ecdh";
+import {
+  registerPublicKey,
+  requestChallenge,
+  setAuthToken,
+  verifyChallenge,
+} from "../services/api";
 import { fingerprint, keyLog } from "./keyLog";
 
 const DB_NAME = "chat-seguro-keys";
 const STORE_NAME = "identities";
+
+// Prefixo da mensagem assinada: IDÊNTICO ao CONTEXT do auth_router.py
+const AUTH_CONTEXT = "vorcar-auth-v1";
+
+// Identidade completa: ECDH (sigilo) + ECDSA (autenticação).
+// Dois pares porque a Web Crypto não deixa uma chave ECDH assinar.
+export type Identity = {
+  ecdh: ECDHKeyPair;
+  sign: CryptoKeyPair;
+};
+
+// ---------------- base64 ----------------
+
+export function toB64(data: ArrayBuffer | Uint8Array): string {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  let binary = "";
+
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
+
+  return btoa(binary);
+}
+
+export function fromB64(value: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+
+  return bytes;
+}
+
+// ---------------- IndexedDB ----------------
 
 // Abre o banco local do navegador
 function openDatabase(): Promise<IDBDatabase> {
@@ -25,146 +64,133 @@ function openDatabase(): Promise<IDBDatabase> {
   });
 }
 
-// Recupera uma identidade ou cria um novo par de chaves
-export async function getOrCreateIdentity(
-  userId: string
-): Promise<ECDHKeyPair> {
+async function saveIdentity(userId: string, identity: Identity): Promise<void> {
   const db = await openDatabase();
 
   try {
-    const saved = await new Promise<ECDHKeyPair | undefined>(
-      (resolve, reject) => {
-        const transaction = db.transaction(STORE_NAME, "readonly");
-        const request = transaction.objectStore(STORE_NAME).get(userId);
-
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error);
-      }
-    );
-
-    if (saved) {
-      keyLog(userId, "[1. CHAVE CARREGADA] Par ECDH P-256 (identidade existente)", [
-        "Origem             : IndexedDB do navegador",
-        "Chave privada      : não exportável, permanece SOMENTE neste navegador",
-        `Chave pública (fp) : ${await fingerprint(await exportPublicKey(saved.publicKey))}`,
-      ]);
-      return saved;
-    }
-
-    const identity = await generateKeyPair();
-
-    keyLog(userId, "[1. CHAVE CRIADA] Par ECDH P-256 (identidade)", [
-      "Origem             : CRIADA agora e salva no IndexedDB",
-      "Chave privada      : não exportável, permanece SOMENTE neste navegador",
-      `Chave pública (fp) : ${await fingerprint(await exportPublicKey(identity.publicKey))}`,
-    ]);
-
     await new Promise<void>((resolve, reject) => {
       const transaction = db.transaction(STORE_NAME, "readwrite");
-
       transaction.objectStore(STORE_NAME).put(identity, userId);
-
       transaction.oncomplete = () => resolve();
       transaction.onerror = () => reject(transaction.error);
     });
-
-    return identity;
   } finally {
     db.close();
   }
 }
 
 /**
- * Busca a identidade criptográfica armazenada no navegador.
- * Não cria novas chaves caso o usuário não exista.
+ * Busca a identidade salva no navegador. Registros no formato antigo
+ * (só ECDH, sem par de assinatura) são tratados como inexistentes.
  */
-export async function getSavedIdentity(
-  userId: string
-): Promise<ECDHKeyPair | null> {
+export async function getSavedIdentity(userId: string): Promise<Identity | null> {
   const db = await openDatabase();
 
   try {
-    return await new Promise<ECDHKeyPair | null>((resolve, reject) => {
+    const saved = await new Promise<Partial<Identity> | undefined>((resolve, reject) => {
       const transaction = db.transaction(STORE_NAME, "readonly");
       const request = transaction.objectStore(STORE_NAME).get(userId);
 
-      request.onsuccess = () => resolve(request.result ?? null);
+      request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
     });
+
+    return saved?.ecdh && saved.sign ? (saved as Identity) : null;
   } finally {
     db.close();
   }
 }
 
-export async function verifyIdentity(
-  userId: string
-): Promise<boolean> {
-  // Busca a identidade salva no navegador
+// ---------------- Geração de chaves ----------------
+
+async function generateSigningKeyPair(): Promise<CryptoKeyPair> {
+  return crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    false, // privada NÃO exportável (a pública sempre é)
+    ["sign", "verify"]
+  );
+}
+
+async function generateIdentity(): Promise<Identity> {
+  return {
+    ecdh: await generateKeyPair(),
+    sign: await generateSigningKeyPair(),
+  };
+}
+
+// ---------------- Desafio-resposta ----------------
+
+// Assina AUTH_CONTEXT|userId|nonce. Os bytes precisam ser os mesmos do servidor.
+async function signChallenge(
+  privateKey: CryptoKey,
+  userId: string,
+  nonce: Uint8Array
+): Promise<Uint8Array> {
+  const prefix = new TextEncoder().encode(`${AUTH_CONTEXT}|${userId}|`);
+  const message = new Uint8Array(prefix.length + nonce.length);
+  message.set(prefix);
+  message.set(nonce, prefix.length);
+
+  const signature = await crypto.subtle.sign(
+    { name: "ECDSA", hash: "SHA-256" },
+    privateKey,
+    message
+  );
+
+  return new Uint8Array(signature); // 64 bytes: r||s
+}
+
+/**
+ * Prova ao servidor a posse da chave privada ECDSA e guarda o token.
+ */
+export async function authenticate(userId: string): Promise<string> {
   const identity = await getSavedIdentity(userId);
 
   if (!identity) {
-    return false;
+    throw new Error("Nenhuma chave de assinatura para este usuário neste navegador.");
   }
 
-  // Busca a chave pública cadastrada no FastAPI
-  const serverPublicKey = await getPublicKey(userId);
+  const { nonce, expires_in } = await requestChallenge(userId);
+  const nonceBytes = fromB64(nonce);
 
-  if (!serverPublicKey) {
-    return false;
-  }
+  const signature = await signChallenge(identity.sign.privateKey, userId, nonceBytes);
+  const token = await verifyChallenge(userId, nonce, toB64(signature));
 
-  // Exporta a chave pública local
-  const publicKeyBuffer = await exportPublicKey(
-    identity.publicKey
-  );
+  setAuthToken(token);
 
-  // Converte a chave local para Base64
-  const bytes = new Uint8Array(publicKeyBuffer);
-  let binary = "";
+  keyLog(userId, "[AUTENTICADO] desafio-resposta concluído", [
+    `Nonce recebido (fp) : ${await fingerprint(nonceBytes)} (válido ${expires_in} s, uso único)`,
+    `Assinatura ECDSA    : ${signature.length} bytes (r||s)`,
+    "Token de sessão     : guardado apenas em memória",
+  ]);
 
-  for (const byte of bytes) {
-    binary += String.fromCharCode(byte);
-  }
-
-  const localPublicKey = btoa(binary);
-
-  // Compara as chaves
-  return localPublicKey === serverPublicKey;
+  return token;
 }
 
-export async function registerNewIdentity(
-  userId: string
-): Promise<void> {
-  // Verifica se o nome já está cadastrado
-  const existingKey = await getPublicKey(userId);
+/**
+ * Cadastro: gera os dois pares, deposita as duas chaves públicas
+ * e já autentica. Lança HttpError 409 se o nome estiver ocupado.
+ */
+export async function registerNewIdentity(userId: string): Promise<void> {
+  const identity = await generateIdentity();
 
-  if (existingKey !== null) {
-    throw new Error("Este nome de usuário já está cadastrado.");
-  }
+  const ecdhPublic = await exportPublicKey(identity.ecdh.publicKey);
+  const signPublic = await crypto.subtle.exportKey("spki", identity.sign.publicKey);
 
-  // Recupera ou gera o par de chaves ECDH
-  const identity = await getOrCreateIdentity(userId);
-
-  // Exporta somente a chave pública
-  const publicKeyBuffer = await exportPublicKey(
-    identity.publicKey
-  );
-
-  // Converte a chave pública para Base64
-  const bytes = new Uint8Array(publicKeyBuffer);
-  let binary = "";
-
-  for (const byte of bytes) {
-    binary += String.fromCharCode(byte);
-  }
-
-  const publicKeyBase64 = btoa(binary);
-
-  // Registra a chave pública no FastAPI
-  await registerPublicKey(userId, publicKeyBase64);
-
-  keyLog(userId, "[2. CHAVE PÚBLICA DEPOSITADA] no servidor", [
-    `POST /keys/${userId} -> OK`,
-    `Fingerprint enviada : ${await fingerprint(publicKeyBuffer)}`,
+  keyLog(userId, "[1. CHAVES CRIADAS] ECDH P-256 (sigilo) + ECDSA P-256 (autenticação)", [
+    "Chaves privadas    : não exportáveis, ficam SOMENTE neste navegador",
+    `ECDH  pública (fp) : ${await fingerprint(ecdhPublic)}`,
+    `ECDSA pública (fp) : ${await fingerprint(signPublic)}`,
   ]);
+
+  await registerPublicKey(userId, toB64(ecdhPublic), toB64(signPublic));
+
+  // Só grava localmente DEPOIS de o servidor aceitar o cadastro
+  await saveIdentity(userId, identity);
+
+  keyLog(userId, "[2. CHAVES PÚBLICAS DEPOSITADAS] no servidor", [
+    `POST /keys/${userId} -> OK`,
+  ]);
+
+  await authenticate(userId);
 }

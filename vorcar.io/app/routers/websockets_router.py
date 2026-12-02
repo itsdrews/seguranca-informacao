@@ -1,12 +1,16 @@
 
+import asyncio
 from datetime import datetime
 import json
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from redis_client import pop_offline_messages, push_offline_message
 from history_store import save_message, get_history
+from routers.auth_router import user_from_token
 
 router = APIRouter(prefix="/ws", tags=["websocket"])
+
+AUTH_TIMEOUT = 5
 
 
 class ConnectionManager:
@@ -17,8 +21,7 @@ class ConnectionManager:
     def is_user_connected(self, user_id: str) -> bool:
         return user_id in self.active_connections
 
-    async def connect(self, user_id: str, websocket: WebSocket):
-        await websocket.accept()
+    def register(self, user_id: str, websocket: WebSocket):
         self.active_connections[user_id] = websocket
 
     def disconnect(self, user_id: str, websocket: WebSocket):
@@ -43,22 +46,43 @@ class ConnectionManager:
 manager = ConnectionManager()
 
 
-@router.websocket("/{user_id}")
-async def websocket_endpoint(websocket: WebSocket, user_id: str):
+async def _authenticate(websocket: WebSocket) -> str | None:
+    """Espera a 1ª mensagem {"type":"AUTH","token":...} e devolve o user_id do token."""
+    try:
+        first = await asyncio.wait_for(websocket.receive_json(), timeout=AUTH_TIMEOUT)
+    except (asyncio.TimeoutError, WebSocketDisconnect, ValueError, KeyError):
+        return None
+    if not isinstance(first, dict) or first.get("type") != "AUTH":
+        return None
+    token = first.get("token")
+    return user_from_token(token) if isinstance(token, str) else None
 
-    # Bloqueio de conexão duplicada
+
+@router.websocket("")   # rota agora é /ws, sem nome na URL
+async def websocket_endpoint(websocket: WebSocket):
+
+    await websocket.accept()
+
+    user_id = await _authenticate(websocket)
+    if user_id is None:
+        try:
+            await websocket.close(code=4401, reason="Token ausente, inválido ou expirado")
+        except RuntimeError:
+            pass   # o cliente já havia fechado
+        return
+
+    # Bloqueio de conexão duplicada: só DEPOIS de autenticar, para que
+    # ninguém consiga "ocupar" o nome de outra pessoa
     if manager.is_user_connected(user_id):
-        await websocket.accept()
         await websocket.close(
             code=4003,
-            reason=(
-                f"O usuário '{user_id}' já está conectado em outra instância."
-            ),
+            reason=f"O usuário '{user_id}' já está conectado em outra instância.",
         )
         return
 
-    await manager.connect(user_id, websocket)
-        # Envia o histórico temporário ao usuário
+    manager.register(user_id, websocket)
+
+    # Envia o histórico temporário ao usuário
     await websocket.send_json({
         "type": "CHAT_HISTORY",
         "messages": get_history(user_id),

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import Sidebar from "../components/Sidebar";
 import ChatWindow from "../components/ChatWindow";
 import type { Message } from "../components/MessageBubble";
-import { getUsers } from "../services/api";
+import { getAuthToken, getUsers } from "../services/api";
 import { connectWebSocket } from "../services/websocket";
 import { encryptMessage, decryptMessage } from "../crypto/messageCrypto";
 
@@ -25,6 +25,12 @@ export default function Chat({ currentUser, onLogout }: ChatProps) {
   const [error, setError] = useState<string | null>(null);
 
   const socketRef = useRef<WebSocket | null>(null);
+
+  // Ref para chamar onLogout de dentro do efeito sem reconectar a cada render
+  const onLogoutRef = useRef(onLogout);
+  useEffect(() => {
+    onLogoutRef.current = onLogout;
+  }, [onLogout]);
 
   // Consulta usuários cadastrados no FastAPI
   useEffect(() => {
@@ -66,7 +72,7 @@ export default function Chat({ currentUser, onLogout }: ChatProps) {
     let active = true;
 
     const socket = connectWebSocket(
-      currentUser,
+      getAuthToken() ?? "",
       async (data: IncomingMessage) => {
         if (!active) return;
 
@@ -131,7 +137,8 @@ export default function Chat({ currentUser, onLogout }: ChatProps) {
             }
           }
         }
-      }
+      },
+      () => onLogoutRef.current() // 4401: token inválido -> volta ao login
     );
 
     socketRef.current = socket;

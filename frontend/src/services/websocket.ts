@@ -2,15 +2,17 @@
 const WS_URL = "ws://127.0.0.1:8000/ws";
 
 export function connectWebSocket(
-  userId: string,
-  onMessage: (data: Record<string, unknown>) => void
+  token: string,
+  onMessage: (data: Record<string, unknown>) => void,
+  onUnauthorized?: () => void
 ): WebSocket {
-  const socket = new WebSocket(
-    `${WS_URL}/${encodeURIComponent(userId)}`
-  );
+  // O nome do usuário NÃO vai mais na URL: o servidor o descobre pelo token
+  const socket = new WebSocket(WS_URL);
 
   socket.onopen = () => {
-    console.log("WebSocket conectado:", userId);
+    // 1ª mensagem obrigatória (o navegador não deixa mandar header Authorization no WS)
+    socket.send(JSON.stringify({ type: "AUTH", token }));
+    console.log("WebSocket conectado; token enviado.");
   };
 
   socket.onmessage = (event: MessageEvent) => {
@@ -27,7 +29,11 @@ export function connectWebSocket(
   };
 
   socket.onclose = (event) => {
-    console.log("WebSocket desconectado:", event.code);
+    console.log("WebSocket desconectado:", event.code, event.reason);
+
+    if (event.code === 4401) {
+      onUnauthorized?.();
+    }
   };
 
   return socket;

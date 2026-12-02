@@ -1,30 +1,28 @@
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter
-from redis_client import (
-    pop_offline_messages,
-    push_offline_message,
-    clear_offline_messages,
-)
+from fastapi import APIRouter, Depends
+from redis_client import pop_offline_messages, push_offline_message
+from routers.auth_router import get_current_user
 from schemas import SendMessagePayload
-from history_store import save_message, clear_user_history
+from history_store import save_message
 
 router = APIRouter(prefix="/messages", tags=["messages"])
 
 
 @router.post("/send", status_code=202)
-def send_message(payload: SendMessagePayload):
+def send_message(
+    payload: SendMessagePayload,
+    sender_id: str = Depends(get_current_user),   # remetente = dono do token
+):
 
-    # Salva a mensagem no histórico temporário
     msg_data = save_message({
-        "sender_id": payload.sender_id,
+        "sender_id": sender_id,
         "recipient_id": payload.recipient_id,
         "encrypted_content": payload.encrypted_content,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     })
 
-    # Enfileira no Redis para o destinatário consumir
     push_offline_message(payload.recipient_id, msg_data)
 
     return {
@@ -33,10 +31,9 @@ def send_message(payload: SendMessagePayload):
     }
 
 
-@router.get("/pending/{user_id}")
-def get_pending_messages(user_id: str):
+@router.get("/pending")
+def get_pending_messages(user_id: str = Depends(get_current_user)):
 
-    # Coleta e limpa mensagens pendentes do usuário
     messages = pop_offline_messages(user_id)
 
     return {
@@ -45,17 +42,4 @@ def get_pending_messages(user_id: str):
         "messages": messages,
     }
 
-
-@router.post("/logout/{user_id}")
-def logout_user(user_id: str):
-
-    # Apaga o histórico temporário do usuário
-    clear_user_history(user_id)
-
-    # Remove mensagens pendentes no Redis
-    clear_offline_messages(user_id)
-
-    return {
-        "status": "success",
-        "message": "Histórico e mensagens pendentes apagados."
-    }
+# O logout saiu daqui e foi para POST /auth/logout (auth_router.py)

@@ -4,7 +4,9 @@ from datetime import datetime
 import json
 import os
 import sys
+from Crypto.Hash import SHA256
 from Crypto.PublicKey import ECC
+from Crypto.Signature import DSS
 import requests
 import websockets
 
@@ -15,6 +17,7 @@ from crypto.kdf import KeyDerivator
 import hashlib
 
 HTTP_URL = "http://localhost:8000"
+AUTH_CONTEXT = "vorcar-auth-v1"   # igual ao CONTEXT do auth_router.py
 
 
 def fp(data: bytes) -> str:
@@ -50,6 +53,12 @@ class ChatClient:
     # Conjunto de destinatários ativos da conversa atual
     self.active_recipients: set[str] = set()
 
+    # Chave de ASSINATURA (ECDSA): usada só no desafio-resposta
+    self.sign_key = self._load_or_create_sign_key()
+    # Sessão HTTP que carregará o "Authorization: Bearer <token>"
+    self.http = requests.Session()
+    self.token: str | None = None
+
   def _load_or_create_identity_key(self) -> ECC.EccKey:
     key_filename = f"{self.user_id}_private.pem"
     if os.path.exists(key_filename):
@@ -69,22 +78,84 @@ class ChatClient:
     ])
     return key
 
-  def deposit_public_key(self):
-    raw_bytes = self.public_key.export_key(format="DER")
-    b64_key = base64.b64encode(raw_bytes).decode("ascii")
-    resp = requests.post(
-        f"{HTTP_URL}/keys/{self.user_id}", json={"public_key": b64_key}
+  def _load_or_create_sign_key(self) -> ECC.EccKey:
+    key_filename = f"{self.user_id}_sign.pem"
+    if os.path.exists(key_filename):
+      with open(key_filename, "rt") as f:
+        key = ECC.import_key(f.read())
+      origem = f"CARREGADA de {key_filename}"
+    else:
+      key = ECC.generate(curve="p256")
+      with open(key_filename, "wt") as f:
+        f.write(key.export_key(format="PEM"))
+      origem = f"CRIADA agora e salva em {key_filename}"
+    klog(self.user_id, "[1b. CHAVE DE ASSINATURA] Par ECDSA P-256 (autenticação)", [
+        f"Origem              : {origem}",
+        "Uso                 : SOMENTE assinar desafios (não cifra, não deriva)",
+        f"Chave pública (fp)  : {fp(key.public_key().export_key(format='DER'))}",
+    ])
+    return key
+
+  def sign_challenge(self, nonce: bytes) -> bytes:
+    msg = f"{AUTH_CONTEXT}|{self.user_id}|".encode("utf-8") + nonce
+    # "fips-186-3" com encoding padrão = r||s (64 bytes), mesmo formato da Web Crypto
+    return DSS.new(self.sign_key, "fips-186-3").sign(SHA256.new(msg))
+
+  def login(self) -> None:
+    resp = self.http.post(
+        f"{HTTP_URL}/auth/challenge", json={"user_id": self.user_id}
     )
     resp.raise_for_status()
-    klog(self.user_id, "[2. CHAVE PÚBLICA DEPOSITADA] no servidor", [
+    nonce_b64 = resp.json()["nonce"]
+    nonce = base64.b64decode(nonce_b64)
+
+    signature = self.sign_challenge(nonce)
+
+    resp = self.http.post(f"{HTTP_URL}/auth/verify", json={
+        "user_id": self.user_id,
+        "nonce": nonce_b64,
+        "signature": base64.b64encode(signature).decode("ascii"),
+    })
+    if resp.status_code == 401:
+      raise PermissionError(
+          "o servidor recusou a assinatura: a chave local não corresponde "
+          f"à cadastrada para '{self.user_id}'."
+      )
+    resp.raise_for_status()
+
+    data = resp.json()
+    self.token = data["access_token"]
+    self.http.headers["Authorization"] = f"Bearer {self.token}"
+
+    klog(self.user_id, "[AUTENTICADO] desafio-resposta concluído", [
+        f"Nonce recebido (fp)  : {fp(nonce)} (32 bytes, válido 60 s)",
+        f"Assinatura ECDSA     : {len(signature)} bytes (r||s) sobre contexto|usuário|nonce",
+        f"Token de sessão      : válido por {data['expires_in']} s (valor não exibido)",
+    ])
+
+  def deposit_public_key(self) -> None:
+    ecdh_der = self.public_key.export_key(format="DER")
+    sign_der = self.sign_key.public_key().export_key(format="DER")
+    resp = self.http.post(f"{HTTP_URL}/keys/{self.user_id}", json={
+        "public_key": base64.b64encode(ecdh_der).decode("ascii"),
+        "sign_public_key": base64.b64encode(sign_der).decode("ascii"),
+    })
+    if resp.status_code == 409:
+      klog(self.user_id, "[2. CADASTRO] usuário já existe no servidor", [
+          "Nada a depositar sem token; seguindo para o desafio-resposta",
+      ])
+      return
+    resp.raise_for_status()
+    klog(self.user_id, "[2. CHAVES PÚBLICAS DEPOSITADAS] no servidor", [
         f"POST /keys/{self.user_id} -> HTTP {resp.status_code}",
-        f"Fingerprint enviada : {fp(raw_bytes)}",
+        f"ECDH  (fp) : {fp(ecdh_der)}",
+        f"ECDSA (fp) : {fp(sign_der)}",
     ])
 
   def fetch_server_keys_list(self) -> list[str]:
     """Consulta no servidor a lista de todos os usuários com chave cadastrada."""
     try:
-      resp = requests.get(f"{HTTP_URL}/keys/")
+      resp = self.http.get(f"{HTTP_URL}/keys/")
       if resp.status_code == 200:
         users = resp.json().get("users", [])
         return [u for u in users if u != self.user_id]
@@ -94,10 +165,7 @@ class ChatClient:
 
   def fetch_peer_key(self, peer_id: str) -> ECC.EccKey | None:
     try:
-      resp = requests.get(
-          f"{HTTP_URL}/keys/{peer_id}",
-          headers={"X-Requester": self.user_id},
-      )
+      resp = self.http.get(f"{HTTP_URL}/keys/{peer_id}")
       if resp.status_code == 200:
         raw_bytes = base64.b64decode(resp.json()["public_key"])
         return ECC.import_key(raw_bytes)
@@ -344,17 +412,24 @@ async def main():
   user_id = sys.argv[1]
   client = ChatClient(user_id)
 
-  print(f"🔄 Depositando/sincronizando chave pública de '{user_id}'...")
+  print(f"🔄 Cadastrando/sincronizando chaves públicas de '{user_id}'...")
   client.deposit_public_key()
-  print("✅ Chave pública registrada no servidor.")
 
-  uri = f"{WS_URL}/{user_id}"
+  print("🔐 Autenticando por desafio-resposta...")
+  try:
+    client.login()
+  except PermissionError as e:
+    print(f"❌ [ACESSO NEGADO] {e}")
+    return
+  print("✅ Autenticado.")
 
   try:
-    async with websockets.connect(uri) as ws:
+    async with websockets.connect(WS_URL) as ws:
+      # 1ª mensagem obrigatória: o token (o servidor fecha com 4401 sem ela)
+      await ws.send(json.dumps({"type": "AUTH", "token": client.token}))
       await asyncio.gather(receive_loop(ws, client), send_loop(ws, client))
   except websockets.exceptions.ConnectionClosedError as e:
-    if e.rcvd and e.rcvd.code == 4003:
+    if e.rcvd and e.rcvd.code in (4003, 4401):
       print(f"\n❌ [ACESSO NEGADO] {e.rcvd.reason}")
     else:
       print(f"\n🔌 Conexão encerrada pelo servidor: {e}")

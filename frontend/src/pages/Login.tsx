@@ -1,8 +1,9 @@
 
 import { useState, type FormEvent } from "react";
-import { getPublicKey } from "../services/api";
+import { HttpError } from "../services/api";
 import {
-  verifyIdentity,
+  authenticate,
+  getSavedIdentity,
   registerNewIdentity,
 } from "../crypto/identity";
 
@@ -26,37 +27,36 @@ export default function Login({ onLogin }: LoginProps) {
     setError(null);
 
     try {
-      // Consulta a identidade cadastrada no backend
-      const publicKey = await getPublicKey(name);
+      const localIdentity = await getSavedIdentity(name);
 
-      if (publicKey !== null) {
-        // Usuário existente: confere a identidade local
-        const validIdentity = await verifyIdentity(name);
-
-        if (!validIdentity) {
-          setError(
-            "Este usuário já está cadastrado, mas sua chave " +
-            "não corresponde à identidade salva neste navegador."
-          );
-          return;
-        }
-
-        onLogin(name);
-        return;
+      if (localIdentity) {
+        // Já existe identidade neste navegador: prova a posse da chave
+        await authenticate(name);
+      } else {
+        // Primeira vez neste navegador: cadastra as duas chaves e autentica
+        await registerNewIdentity(name);
       }
 
-      // Usuário novo: gera e registra a identidade
-      await registerNewIdentity(name);
-
-      // Cadastro concluído: entra no chat
       onLogin(name);
     } catch (err) {
       console.error("Erro ao identificar usuário:", err);
 
-      setError(
-        "Não foi possível concluir o cadastro ou a identificação. " +
-        "Verifique a conexão com o servidor e tente novamente."
-      );
+      if (err instanceof HttpError && err.status === 409) {
+        setError(
+          "Este nome já está cadastrado com outra identidade " +
+          "(outro navegador ou dispositivo)."
+        );
+      } else if (err instanceof HttpError && err.status === 401) {
+        setError(
+          "O servidor recusou a assinatura: a chave deste navegador " +
+          "não corresponde a este usuário."
+        );
+      } else {
+        setError(
+          "Não foi possível concluir o cadastro ou a identificação. " +
+          "Verifique a conexão com o servidor e tente novamente."
+        );
+      }
     } finally {
       setLoading(false);
     }

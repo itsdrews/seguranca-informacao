@@ -41,7 +41,7 @@ async function getSessionKeys(
     throw new Error("Identidade local não encontrada.");
   }
 
-  const peerKeyBase64 = await getPublicKey(peerUser, currentUser);
+  const peerKeyBase64 = await getPublicKey(peerUser);
 
   if (!peerKeyBase64) {
     throw new Error("Chave pública do destinatário indisponível.");
@@ -51,7 +51,7 @@ async function getSessionKeys(
   const peerPublicKey = await importPublicKey(peerKeyBytes.buffer);
 
   const sharedSecret = await deriveSharedSecret(
-    identity.privateKey,
+    identity.ecdh.privateKey,
     peerPublicKey
   );
 

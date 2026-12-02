@@ -5,6 +5,7 @@ from database import Base, engine
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from redis_client import check_redis_connection
+from routers.auth_router import router as auth_router
 from routers.keys_router import router as keys_router
 from routers.messages_router import router as messages_router
 from routers.websockets_router import router as websockets_router
@@ -46,10 +47,11 @@ app.add_middleware(
     ],
     allow_credentials=False,
     allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type", "X-Requester"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 # Registra as rotas do backend
+app.include_router(auth_router)
 app.include_router(keys_router)
 app.include_router(messages_router)
 app.include_router(websockets_router)
