@@ -15,6 +15,9 @@ venv/
 node_modules/
 dist/
 
+# Certificados TLS locais (gerados pelo mkcert / iniciar.ps1)
+certs/
+
 # Saída do SonarQube
 .scannerwork/
 
@@ -23,6 +26,7 @@ dist/
 *_contatos.json
 *_prekeys.json
 *_evidencias.jsonl
+*_historico.jsonl
 *.json.tmp
 dump.rdb
 app.db.legado-*

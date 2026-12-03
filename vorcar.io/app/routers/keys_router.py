@@ -213,7 +213,7 @@ async def deposit_public_key(
 
 
 @router.post("/{user_id}/prekey", status_code=201)
-def publish_prekey(
+async def publish_prekey(
     payload: PrekeyPayload,
     user_id: str = Path(min_length=1, max_length=30),
     db: Session = Depends(get_db),
@@ -268,7 +268,15 @@ def publish_prekey(
       f"Fingerprint : {_fp(spk)}",
       "Assinatura  : ECDSA do dono verificada ✅",
       "Sigilo futuro: mensagens novas usam esta pré-chave + chave efêmera",
+      "Clientes avisados (PREKEY_UPDATED) para renovar as sessões com este usuário",
   ])
+
+  # Quem já tem sessão aberta com este usuário precisa passar a usar a nova
+  # pré-chave: as antigas são descartadas pelo dono depois de algumas trocas.
+  await manager.broadcast_event(
+      {"type": "PREKEY_UPDATED", "user_id": user_id, "prekey_id": payload.prekey_id},
+      exclude_user=user_id,
+  )
   return {"status": "published", "prekey_id": payload.prekey_id}
 
 

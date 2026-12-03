@@ -7,6 +7,7 @@ import { connectWebSocket } from "../services/websocket";
 import {
   decryptMessage,
   encryptMessage,
+  forgetSendSession,
   forgetSessions,
   refreshSession,
   type GroupInfo,
@@ -22,6 +23,7 @@ import {
   trustContact,
 } from "../crypto/contacts";
 import { groupId, sortedUnique } from "../crypto/protocol";
+import { loadHistory, saveHistory } from "../crypto/historyStore";
 
 type ChatProps = {
   currentUser: string;
@@ -58,6 +60,41 @@ export default function Chat({ currentUser, onLogout }: ChatProps) {
   }, [onLogout]);
 
   useEffect(() => onContactsChange(() => setContactsVersion((v) => v + 1)), []);
+
+  // Histórico local (o servidor não guarda nada legível): restaura ao entrar...
+  const historyLoaded = useRef(false);
+  const saveQueue = useRef<Promise<void>>(Promise.resolve());
+
+  useEffect(() => {
+    let active = true;
+    historyLoaded.current = false;
+
+    loadHistory(currentUser).then((history) => {
+      if (!active) return;
+      // Mensagens que chegaram (fila offline) antes do histórico carregar vêm depois dele
+      setMessages((current) => {
+        const merged: Record<string, Message[]> = { ...history.messages };
+        for (const [id, list] of Object.entries(current)) {
+          merged[id] = [...(merged[id] ?? []), ...list];
+        }
+        return merged;
+      });
+      setGroups((current) => ({ ...history.groups, ...current }));
+      historyLoaded.current = true;
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [currentUser]);
+
+  // ...e salva (cifrado) a cada mudança, uma gravação de cada vez
+  useEffect(() => {
+    if (!historyLoaded.current) return;
+    saveQueue.current = saveQueue.current
+      .then(() => saveHistory(currentUser, { messages, groups }))
+      .catch((err) => console.warn("Não foi possível salvar o histórico local:", err));
+  }, [currentUser, messages, groups]);
 
   const addMessage = useCallback((conversationId: string, message: Message) => {
     setMessages((previous) => ({
@@ -118,6 +155,14 @@ export default function Chat({ currentUser, onLogout }: ChatProps) {
           return;
         }
 
+        // O contato publicou nova pré-chave (novo login/F5): renova a sessão de envio
+        if (data.type === "PREKEY_UPDATED" && data.user_id) {
+          if (forgetSendSession(currentUser, data.user_id)) {
+            console.log(`Sessão com ${data.user_id} renovada: nova pré-chave publicada.`);
+          }
+          return;
+        }
+
         if (data.type === "USER_CONNECTED" || data.type === "USER_DISCONNECTED") {
           console.log(data.type === "USER_CONNECTED" ? "Usuário conectado:" : "Usuário desconectado:", data.user_id);
           return;
@@ -151,7 +196,8 @@ export default function Chat({ currentUser, onLogout }: ChatProps) {
           }
         }
       },
-      () => onLogoutRef.current() // 4401: token inválido -> volta ao login
+      () => onLogoutRef.current(), // 4401: token inválido -> volta ao login
+      (reason) => active && setError(`Conexão recusada: ${reason || "você já está conectado em outra aba ou janela."} Feche a outra e recarregue esta.`)
     );
 
     socketRef.current = socket;

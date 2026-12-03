@@ -1,4 +1,6 @@
-const API_URL = "http://127.0.0.1:8000";
+// HTTPS por padrão (certificado do mkcert). Para rodar sem TLS, crie
+// frontend/.env.local com VITE_API_URL=http://127.0.0.1:8000
+export const API_URL: string = import.meta.env.VITE_API_URL ?? "https://127.0.0.1:8000";
 
 // Tipos das respostas da API
 type UsersResponse = { users: string[] };

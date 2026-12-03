@@ -1,10 +1,13 @@
+import { API_URL } from "./api";
 
-const WS_URL = "ws://127.0.0.1:8000/ws";
+// https:// -> wss:// (WebSocket sobre TLS); http:// -> ws://
+const WS_URL = API_URL.replace(/^http/, "ws") + "/ws";
 
 export function connectWebSocket(
   token: string,
   onMessage: (data: Record<string, unknown>) => void,
-  onUnauthorized?: () => void
+  onUnauthorized?: () => void,
+  onDuplicate?: (reason: string) => void
 ): WebSocket {
   // O nome do usuário NÃO vai mais na URL: o servidor o descobre pelo token
   const socket = new WebSocket(WS_URL);
@@ -33,6 +36,11 @@ export function connectWebSocket(
 
     if (event.code === 4401) {
       onUnauthorized?.();
+    }
+
+    // 4003: o mesmo usuário já tem uma conexão ativa (outra aba, janela ou o CLI)
+    if (event.code === 4003) {
+      onDuplicate?.(event.reason);
     }
   };
 

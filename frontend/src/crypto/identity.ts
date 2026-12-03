@@ -91,7 +91,7 @@ async function saveIdentity(userId: string, identity: Identity): Promise<void> {
  * Busca a identidade salva no navegador. Registros no formato antigo
  * (só ECDH, sem par de assinatura) são tratados como inexistentes.
  */
-async function readValue<T>(key: string): Promise<T | undefined> {
+export async function readValue<T>(key: string): Promise<T | undefined> {
   const db = await openDatabase();
 
   try {
@@ -105,7 +105,7 @@ async function readValue<T>(key: string): Promise<T | undefined> {
   }
 }
 
-async function writeValue(key: string, value: unknown): Promise<void> {
+export async function writeValue(key: string, value: unknown): Promise<void> {
   const db = await openDatabase();
 
   try {

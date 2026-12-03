@@ -38,6 +38,11 @@ type SendSession = SessionKeys & { ekDer: Uint8Array; spkId: number };
 const sendSessions = new Map<string, SendSession>();
 const recvSessions = new Map<string, SessionKeys>();
 
+/** O contato publicou nova pré-chave: a próxima mensagem abre sessão nova. */
+export function forgetSendSession(currentUser: string, peer: string): boolean {
+  return sendSessions.delete(`${currentUser}|${peer}`);
+}
+
 export function forgetSessions(currentUser: string, peer: string): void {
   sendSessions.delete(`${currentUser}|${peer}`);
   for (const key of [...recvSessions.keys()]) {

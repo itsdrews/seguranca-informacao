@@ -11,9 +11,16 @@ Arquivos de estado (todos locais, fora do git):
   <usuario>_counters.json   contadores anti-replay (R4)
   <usuario>_contatos.json   chaves fixadas dos contatos (R3)
   <usuario>_evidencias.jsonl mensagens recebidas com assinatura (R6)
+  <usuario>_historico.jsonl  histórico das conversas (só neste computador)
 
 As chaves privadas podem ser protegidas por senha (R7): variável de ambiente
 VORCAR_SENHA ou pergunta no terminal.
+
+Transporte: HTTPS/WSS por padrão (certificado do mkcert, ver README).
+  VORCAR_SERVIDOR  endereço do servidor (padrão https://localhost:8000;
+                   use http://localhost:8000 para rodar sem TLS)
+  VORCAR_CA        autoridade certificadora confiável (padrão
+                   certs/rootCA.pem na raiz do repositório)
 """
 
 import asyncio
@@ -23,6 +30,8 @@ import getpass
 import hashlib
 import json
 import os
+from pathlib import Path
+import ssl
 import sys
 import uuid
 
@@ -35,8 +44,9 @@ from crypto.blowfish import BlowfishCipher
 from crypto.hmac import MessageAuthenticator
 from crypto import protocol as P
 
-HTTP_URL = "http://localhost:8000"
-WS_URL = "ws://localhost:8000/ws"
+HTTP_URL = os.environ.get("VORCAR_SERVIDOR", "https://localhost:8000").rstrip("/")
+WS_URL = HTTP_URL.replace("http", "ws", 1) + "/ws"
+DEFAULT_CA = Path(__file__).resolve().parents[2] / "certs" / "rootCA.pem"
 AUTH_CONTEXT = "vorcar-auth-v1"   # igual ao CONTEXT do auth_router.py
 
 PREKEYS_KEPT = 3   # pré-chaves guardadas (a atual + 2 anteriores)
@@ -78,6 +88,28 @@ def klog(user: str, title: str, lines: list[str]):
 
 class KeyChangedError(ValueError):
   """A chave de um contato não confere com a que foi fixada (R3)."""
+
+
+def tls_settings() -> tuple[str | bool, ssl.SSLContext | None]:
+  """Configuração de TLS: (verify do requests, contexto SSL do websockets).
+
+  O cliente só confia no certificado assinado pela autoridade do mkcert.
+  Assim ele AUTENTICA o servidor: um impostor sem esse certificado é recusado.
+  """
+  if HTTP_URL.startswith("http://"):
+    print("⚠️  [SEM TLS] conexão em texto claro: token de sessão e metadados "
+          "podem ser lidos na rede. Use https:// em vez de http://.")
+    return True, None
+
+  ca = Path(os.environ.get("VORCAR_CA", DEFAULT_CA))
+  if not ca.exists():
+    raise PermissionError(
+        f"autoridade certificadora não encontrada em {ca}. Gere os certificados "
+        "com o iniciar.ps1 (ou os comandos do mkcert no README) ou aponte VORCAR_CA."
+    )
+  context = ssl.create_default_context(cafile=str(ca))
+  print(f"🔒 [TLS] {HTTP_URL} | servidor autenticado pelo certificado da CA {ca.name}")
+  return str(ca), context
 
 
 def get_passphrase() -> str | None:
@@ -129,7 +161,15 @@ class ChatClient:
     # R6: evidências de autoria
     self.evidence_file = f"{user_id}_evidencias.jsonl"
 
+    # Histórico local: o servidor não tem como devolver mensagens legíveis
+    # (criptografia ponta a ponta + sigilo futuro), então cada cliente guarda o seu
+    self.history_file = f"{user_id}_historico.jsonl"
+
     self.http = requests.Session()
+    # Ignora REQUESTS_CA_BUNDLE / proxies do ambiente: senão o requests troca a
+    # CA configurada abaixo pela do ambiente (comportamento conhecido do requests)
+    self.http.trust_env = False
+    self.http.verify, self.ssl_context = tls_settings()
     self.token: str | None = None
 
   # ---------------- arquivos ----------------
@@ -206,6 +246,41 @@ class ChatClient:
 
   def _save_contacts(self) -> None:
     self._save_json(self.contacts_file, self.contacts)
+
+  # ---------------- histórico local ----------------
+
+  def conversation_id(self) -> str | None:
+    """Conversa aberta: o nome do contato ou o id do grupo."""
+    recipients = sorted(self.active_recipients)
+    if not recipients:
+      return None
+    if len(recipients) == 1:
+      return recipients[0]
+    return P.group_id(recipients + [self.user_id])
+
+  def record_history(self, conversation: str, sender: str, text: str, hour: str) -> None:
+    with open(self.history_file, "at", encoding="utf-8") as f:
+      f.write(json.dumps({
+          "conversa": conversation, "de": sender, "texto": text, "hora": hour,
+          "data": datetime.now().strftime("%d/%m/%Y"),
+      }, ensure_ascii=False) + "\n")
+
+  def history(self, conversation: str, limit: int = 10) -> list[dict]:
+    if not os.path.exists(self.history_file):
+      return []
+    with open(self.history_file, "rt", encoding="utf-8") as f:
+      items = [json.loads(line) for line in f if line.strip()]
+    return [i for i in items if i["conversa"] == conversation][-limit:]
+
+  def print_history(self, conversation: str, limit: int = 10) -> None:
+    items = self.history(conversation, limit)
+    if not items:
+      print(f"   (sem histórico local com {conversation})")
+      return
+    print(f"\n📜 [HISTÓRICO LOCAL] últimas {len(items)} mensagem(ns) com {conversation}:")
+    for i in items:
+      print(f"   [{i['data']} {i['hora']}] {i['de']}: {i['texto']}")
+    print()
 
   # ---------------- cadastro e autenticação ----------------
 
@@ -627,6 +702,16 @@ async def receive_loop(ws, client: ChatClient):
         print(f"\r[{now_time}] [SISTEMA] {peer} {estado}.\n> ", end="", flush=True)
       continue
 
+    if event_type == "PREKEY_UPDATED":
+      # O contato publicou nova pré-chave: a próxima mensagem para ele abre
+      # sessão nova (a pré-chave antiga logo será descartada por ele)
+      peer = data.get("user_id")
+      if client.send_sessions.pop(peer, None) is not None:
+        klog(client.user_id, f"[SESSÃO RENOVADA] '{peer}' publicou a pré-chave {data.get('prekey_id')}", [
+            "A próxima mensagem usa a pré-chave nova e uma nova chave efêmera",
+        ])
+      continue
+
     if event_type == "KEY_ROTATED":
       peer = data.get("user_id")
       if peer in client.contacts and peer != client.user_id:
@@ -643,6 +728,7 @@ async def receive_loop(ws, client: ChatClient):
     if sender and encrypted_content:
       try:
         text, msg_time, group = client.decrypt_from(sender, encrypted_content)
+        client.record_history(group["id"] if group else sender, sender, text, msg_time)
         prefix = f"[{group['id']}] " if group else ""
         print(f"\r[{msg_time}] {prefix}{sender} diz: {text}\n> ", end="", flush=True)
       except Exception as e:
@@ -682,6 +768,7 @@ async def send_loop(ws, client: ChatClient):
             client.ensure_send_session(t, refresh=True)
           tipo = "grupo" if len(targets) > 1 else "conversa privada"
           print(f"💬 {tipo.capitalize()} com: {', '.join(sorted(targets))}")
+          client.print_history(client.conversation_id())
         print("> ", end="", flush=True)
 
       elif args[0] == "/verificar" and len(args) == 2:
@@ -696,6 +783,14 @@ async def send_loop(ws, client: ChatClient):
 
       elif args[0] == "/confiar" and len(args) == 2:
         client.trust_contact(args[1])
+
+      elif args[0] == "/historico":
+        conversa = args[1] if len(args) > 1 else client.conversation_id()
+        if not conversa:
+          print("⚠️ Abra uma conversa com /chat ou informe: /historico <usuario|grupo>")
+        else:
+          client.print_history(conversa, 50)
+        print("> ", end="", flush=True)
 
       elif args[0] == "/rotacionar":
         client.rotate_keys()
@@ -748,6 +843,7 @@ async def send_text(ws, client: ChatClient, text: str) -> None:
         "Não existe chave de grupo: cada cópia usa a sessão remetente->membro",
     ])
   msg_id = uuid.uuid4().hex   # o mesmo em todas as cópias da mensagem
+  client.record_history(group["id"] if group else recipients[0], client.user_id, text, now_time)
 
   for recipient in recipients:
     try:
@@ -770,6 +866,7 @@ def print_help():
   print(" /confiar <usuario>     - Aceita a NOVA chave de um contato")
   print(" /rotacionar            - Troca as próprias chaves (R2)")
   print(" /prekey                - Publica uma nova pré-chave (R7)")
+  print(" /historico [conversa]  - Mostra o histórico local da conversa")
   print(" /status                - Destinatários, pré-chaves e contatos")
   print(" /ajuda                 - Exibe esta mensagem")
   print(" /sair                  - Encerra o chat")
@@ -788,6 +885,17 @@ async def main():
     print(f"❌ {e}")
     return
 
+  try:
+    client.http.get(f"{HTTP_URL}/", timeout=5)
+  except requests.exceptions.SSLError:
+    print(f"❌ [TLS] o certificado de {HTTP_URL} não é confiável (não foi emitido "
+          "pela CA esperada). Conexão recusada: pode ser um servidor impostor.")
+    return
+  except requests.exceptions.ConnectionError:
+    print(f"❌ Servidor inacessível em {HTTP_URL}. Ele está rodando "
+          f"{'com TLS' if HTTP_URL.startswith('https') else 'sem TLS'}?")
+    return
+
   print(f"🔄 Cadastrando/sincronizando chaves públicas de '{user_id}'...")
   client.deposit_public_key()
 
@@ -801,7 +909,7 @@ async def main():
   print("✅ Autenticado.")
 
   try:
-    async with websockets.connect(WS_URL) as ws:
+    async with websockets.connect(WS_URL, ssl=client.ssl_context) as ws:
       await ws.send(json.dumps({"type": "AUTH", "token": client.token}))
       await asyncio.gather(receive_loop(ws, client), send_loop(ws, client))
   except websockets.exceptions.ConnectionClosedError as e:

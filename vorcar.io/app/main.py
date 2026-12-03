@@ -4,7 +4,7 @@ from datetime import datetime
 import os
 
 from database import Base, engine
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from sqlalchemy import inspect, text
 from fastapi.middleware.cors import CORSMiddleware
 from redis_client import check_redis_connection
@@ -81,10 +81,13 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# Permite requisições HTTP do frontend React
+# Permite requisições do frontend React (HTTPS com o certificado do mkcert;
+# as origens http:// ficam para quem roda sem TLS)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
+        "https://localhost:5173",
+        "https://127.0.0.1:5173",
         "http://localhost:5173",
         "http://127.0.0.1:5173",
     ],
@@ -101,5 +104,9 @@ app.include_router(websockets_router)
 
 
 @app.get("/")
-def root():
-    return {"status": "API operando com SQLite e Redis"}
+def root(request: Request):
+    return {
+        "status": "API operando com SQLite e Redis",
+        "transporte": "TLS (https/wss)" if request.url.scheme == "https"
+        else "SEM TLS (http/ws): token e metadados trafegam em claro",
+    }
