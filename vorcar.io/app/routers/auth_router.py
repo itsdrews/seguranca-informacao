@@ -6,7 +6,7 @@ from datetime import datetime
 from Crypto.Hash import SHA256
 from Crypto.PublicKey import ECC
 from Crypto.Signature import DSS
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
@@ -15,6 +15,7 @@ from history_store import clear_user_history
 from models.user_public_key_model import UserPublicKeyModel
 from redis_client import clear_offline_messages, redis_client
 from schemas import ChallengeRequest, ChallengeResponse, TokenResponse, VerifyRequest
+from security_log import log_denied
 
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -39,10 +40,17 @@ def user_from_token(token: str | None) -> str | None:
 
 
 def get_current_user(
+        request: Request,
         credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
 ) -> str:
     user_id = user_from_token(credentials.credentials if credentials else None)
     if user_id is None:
+        log_denied("TOKEN RECUSADO", [
+            f"Rota      : {request.method} {request.url.path}",
+            "Motivo    : " + ("token ausente" if credentials is None
+                              else "token inválido ou expirado"),
+            "Resultado : HTTP 401",
+        ])
         raise HTTPException(
             status_code=401,
             detail="Token ausente, inválido ou expirado",
@@ -81,19 +89,28 @@ def create_challenge(body: ChallengeRequest):
 
 @router.post("/verify", response_model=TokenResponse)
 def verify_challenge(body: VerifyRequest, db: Session = Depends(get_db)):
-    fail = HTTPException(status_code=401, detail="Desafio inválido ou assinatura incorreta")
+    def fail(motivo: str) -> HTTPException:
+        # Mesma resposta genérica ao cliente; o motivo real fica só no log
+        log_denied("AUTENTICAÇÃO FALHOU", [
+            f"Usuário   : '{body.user_id}'",
+            f"Motivo    : {motivo}",
+            "Resultado : HTTP 401, nenhum token emitido",
+        ])
+        return HTTPException(status_code=401, detail="Desafio inválido ou assinatura incorreta")
 
     try:
         nonce = base64.b64decode(body.nonce, validate=True)
         signature = base64.b64decode(body.signature, validate=True)
     except binascii.Error:
-        raise fail
+        raise fail("nonce ou assinatura com base64 malformado")
     if len(nonce) != NONCE_BYTES or len(signature) != 64:
-        raise fail
+        raise fail("tamanho de nonce ou de assinatura inválido")
 
     owner = redis_client.getdel(f"auth:nonce:{nonce.hex()}")
-    if owner is None or owner != body.user_id:   # expirado, já usado ou de outro usuário
-        raise fail
+    if owner is None:
+        raise fail("desafio expirado, inexistente ou JÁ USADO (replay de login)")
+    if owner != body.user_id:
+        raise fail(f"desafio emitido para '{owner}', não para '{body.user_id}'")
 
     record = (
         db.query(UserPublicKeyModel)
@@ -101,13 +118,13 @@ def verify_challenge(body: VerifyRequest, db: Session = Depends(get_db)):
         .first()
     )
     if record is None or record.sign_public_key is None:
-        raise fail
+        raise fail("usuário sem chave de assinatura cadastrada")
 
     try:
         verifier = DSS.new(ECC.import_key(record.sign_public_key), "fips-186-3")
         verifier.verify(SHA256.new(challenge_message(body.user_id, nonce)), signature)
     except ValueError:
-        raise fail
+        raise fail("assinatura ECDSA NÃO confere com a chave pública cadastrada")
     token = secrets.token_urlsafe(32)
     redis_client.set(f"auth:session:{token}", body.user_id, ex=SESSION_TTL)
 

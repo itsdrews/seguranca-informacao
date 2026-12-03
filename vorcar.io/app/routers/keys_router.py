@@ -22,6 +22,7 @@ from models.user_public_key_model import UserPublicKeyModel
 from routers.auth_router import get_current_user, get_optional_user
 from routers.websockets_router import manager
 from schemas import PublicKeyPayload
+from security_log import log_denied
 
 router = APIRouter(prefix="/keys", tags=["keys"])
 
@@ -93,11 +94,21 @@ async def deposit_public_key(
   else:
     # NOME JÁ EXISTE: só o dono autenticado pode trocar as chaves
     if current_user is None:
+      log_denied("TROCA DE CHAVE RECUSADA", [
+          f"Usuário alvo : '{user_id}' (já cadastrado, fp ECDH {_fp(record.public_key)})",
+          "Motivo       : pedido sem token de sessão",
+          "Resultado    : HTTP 409, chaves mantidas",
+      ])
       raise HTTPException(
           status_code=409,
           detail="Usuário já cadastrado. Autentique-se para alterar as chaves.",
       )
     if current_user != user_id:
+      log_denied("TROCA DE CHAVE RECUSADA", [
+          f"Usuário alvo : '{user_id}' (fp ECDH {_fp(record.public_key)})",
+          f"Motivo       : autenticado como '{current_user}', não é o dono",
+          "Resultado    : HTTP 403, chaves mantidas",
+      ])
       raise HTTPException(
           status_code=403, detail="Você só pode alterar as suas próprias chaves."
       )

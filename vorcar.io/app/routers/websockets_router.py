@@ -7,6 +7,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from redis_client import pop_offline_messages, push_offline_message
 from history_store import save_message, get_history
 from routers.auth_router import user_from_token
+from security_log import log_denied
 
 router = APIRouter(prefix="/ws", tags=["websocket"])
 
@@ -65,6 +66,10 @@ async def websocket_endpoint(websocket: WebSocket):
 
     user_id = await _authenticate(websocket)
     if user_id is None:
+        log_denied("CONEXÃO WEBSOCKET RECUSADA", [
+            "Motivo    : token ausente, inválido ou expirado na mensagem AUTH",
+            "Resultado : conexão fechada com código 4401",
+        ])
         try:
             await websocket.close(code=4401, reason="Token ausente, inválido ou expirado")
         except RuntimeError:
@@ -74,6 +79,11 @@ async def websocket_endpoint(websocket: WebSocket):
     # Bloqueio de conexão duplicada: só DEPOIS de autenticar, para que
     # ninguém consiga "ocupar" o nome de outra pessoa
     if manager.is_user_connected(user_id):
+        log_denied("CONEXÃO WEBSOCKET RECUSADA", [
+            f"Usuário   : '{user_id}' (autenticado)",
+            "Motivo    : já existe uma conexão ativa deste usuário",
+            "Resultado : conexão fechada com código 4003",
+        ])
         await websocket.close(
             code=4003,
             reason=f"O usuário '{user_id}' já está conectado em outra instância.",

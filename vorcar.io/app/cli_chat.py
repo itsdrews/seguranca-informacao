@@ -19,6 +19,33 @@ import hashlib
 HTTP_URL = "http://localhost:8000"
 AUTH_CONTEXT = "vorcar-auth-v1"   # igual ao CONTEXT do auth_router.py
 
+# R4: versão do formato do pacote e rótulo do HMAC (igual em messageCrypto.ts)
+PACKET_VERSION = 1
+MAC_LABEL = b"chat-e2e-mac-v1"
+
+
+def _field(data: bytes) -> bytes:
+  """Campo com prefixo de 2 bytes de tamanho: evita ambiguidade entre campos."""
+  return len(data).to_bytes(2, "big") + data
+
+
+def mac_input(sender: str, recipient: str, ctr: int, iv: bytes,
+              ciphertext: bytes) -> bytes:
+  """Dados autenticados pelo HMAC (R4).
+
+  Inclui DIREÇÃO (remetente -> destinatário) e CONTADOR, além de IV e cifra:
+    - pacote refletido (alice->bob devolvido como bob->alice) não confere;
+    - pacote repetido traz um contador já aceito e é rejeitado.
+  """
+  return (
+      _field(MAC_LABEL)
+      + _field(sender.encode("utf-8"))
+      + _field(recipient.encode("utf-8"))
+      + ctr.to_bytes(8, "big")
+      + iv
+      + ciphertext
+  )
+
 
 def fp(data: bytes) -> str:
   """Impressão digital curta (SHA-256 truncado) - permite comparar chaves
@@ -53,11 +80,31 @@ class ChatClient:
     # Conjunto de destinatários ativos da conversa atual
     self.active_recipients: set[str] = set()
 
+    # R4: contadores por sentido, persistidos em disco
+    # send["dest|fp(K_mac)"] = último ENVIADO; recv["rem|fp(K_mac)"] = último ACEITO
+    # Indexar pela chave de sessão faz os contadores recomeçarem sozinhos
+    # quando uma das identidades muda (pacotes antigos já falham no HMAC).
+    self.counters_file = f"{self.user_id}_counters.json"
+    self.counters = self._load_counters()
+
     # Chave de ASSINATURA (ECDSA): usada só no desafio-resposta
     self.sign_key = self._load_or_create_sign_key()
     # Sessão HTTP que carregará o "Authorization: Bearer <token>"
     self.http = requests.Session()
     self.token: str | None = None
+
+  def _load_counters(self) -> dict[str, dict[str, int]]:
+    if os.path.exists(self.counters_file):
+      with open(self.counters_file, "rt") as f:
+        data = json.load(f)
+      return {"send": data.get("send", {}), "recv": data.get("recv", {})}
+    return {"send": {}, "recv": {}}
+
+  def _save_counters(self) -> None:
+    tmp = self.counters_file + ".tmp"
+    with open(tmp, "wt") as f:
+      json.dump(self.counters, f)
+    os.replace(tmp, self.counters_file)
 
   def _load_or_create_identity_key(self) -> ECC.EccKey:
     key_filename = f"{self.user_id}_private.pem"
@@ -216,13 +263,24 @@ class ChatClient:
     iv, ciphertext = self.cipher.encrypt(
         payload_data.encode("utf-8"), cipher_key
     )
-    tag = self.authenticator.sign(iv + ciphertext, mac_key)
+    # R4: próximo contador deste sentido (persistido ANTES do envio)
+    slot = f"{recipient_id}|{fp(mac_key)}"
+    ctr = self.counters["send"].get(slot, 0) + 1
+    self.counters["send"][slot] = ctr
+    self._save_counters()
+
+    tag = self.authenticator.sign(
+        mac_input(self.user_id, recipient_id, ctr, iv, ciphertext), mac_key
+    )
     klog(self.user_id, f"[4. CIFRANDO] para '{recipient_id}'", [
         f"Usando K_cifra {fp(cipher_key)} / K_mac {fp(mac_key)} (sessão {self.user_id}<->{recipient_id})",
         f"IV aleatório: {iv.hex()} | {len(ciphertext)} bytes cifrados | tag HMAC {tag.hex()[:16]}...",
+        f"HMAC cobre: direção {self.user_id}->{recipient_id} + contador {ctr} + IV + cifra (R4)",
     ])
 
     packet = {
+        "v": PACKET_VERSION,
+        "ctr": ctr,
         "iv": base64.b64encode(iv).decode("ascii"),
         "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
         "tag": base64.b64encode(tag).decode("ascii"),
@@ -240,16 +298,43 @@ class ChatClient:
     raw_json = base64.b64decode(payload_b64).decode("utf-8")
     packet = json.loads(raw_json)
 
+    ctr = packet.get("ctr")
+    if packet.get("v") != PACKET_VERSION or not isinstance(ctr, int) or ctr < 1:
+      klog(self.user_id, f"⛔ [PACOTE RECUSADO] de '{sender_id}'", [
+          f"Formato sem versão/contador válido (esperado v={PACKET_VERSION})",
+      ])
+      raise ValueError("pacote em formato antigo ou sem contador (R4).")
+
     iv = base64.b64decode(packet["iv"])
     ciphertext = base64.b64decode(packet["ciphertext"])
     tag = base64.b64decode(packet["tag"])
 
-    if not self.authenticator.verify(iv + ciphertext, mac_key, tag):
-      raise ValueError("Falha de autenticação HMAC! Mensagem adulterada.")
+    # Direção: quem envia é o sender_id informado; quem recebe sou EU
+    data_mac = mac_input(sender_id, self.user_id, ctr, iv, ciphertext)
+    if not self.authenticator.verify(data_mac, mac_key, tag):
+      klog(self.user_id, f"⛔ [AUTENTICAÇÃO FALHOU] pacote atribuído a '{sender_id}'", [
+          f"HMAC não confere com a direção {sender_id}->{self.user_id} (contador {ctr})",
+          "Causa provável: mensagem adulterada, chave errada ou REFLEXÃO",
+          "(pacote que eu mesmo enviei, devolvido como se fosse do outro lado)",
+      ])
+      raise ValueError("falha de autenticação HMAC (adulterada ou refletida).")
+
+    # Anti-replay: só DEPOIS do HMAC (um atacante não consegue avançar o contador)
+    slot = f"{sender_id}|{fp(mac_key)}"
+    last = self.counters["recv"].get(slot, 0)
+    if ctr <= last:
+      klog(self.user_id, f"⛔ [REPLAY REJEITADO] pacote de '{sender_id}'", [
+          f"Contador {ctr} <= {last} (último aceito deste remetente)",
+          "HMAC era válido: é uma cópia de mensagem já recebida",
+      ])
+      raise ValueError(f"replay detectado (contador {ctr} já aceito).")
 
     decrypted_bytes = self.cipher.decrypt(iv, ciphertext, cipher_key)
+    self.counters["recv"][slot] = ctr
+    self._save_counters()
     klog(self.user_id, f"[5. DECIFRADO] mensagem de '{sender_id}'", [
         f"HMAC válido com K_mac {fp(mac_key)} -> integridade e autenticidade OK",
+        f"Direção {sender_id}->{self.user_id} confirmada | contador {ctr} > {last} (último aceito)",
         f"Decifrado com K_cifra {fp(cipher_key)} (sessão {sender_id}<->{self.user_id})",
     ])
     data = json.loads(decrypted_bytes.decode("utf-8"))

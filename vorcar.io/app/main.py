@@ -1,8 +1,11 @@
 
 from contextlib import asynccontextmanager
+from datetime import datetime
+import os
 
 from database import Base, engine
 from fastapi import FastAPI
+from sqlalchemy import inspect
 from fastapi.middleware.cors import CORSMiddleware
 from redis_client import check_redis_connection
 from routers.auth_router import router as auth_router
@@ -24,6 +27,11 @@ async def lifespan(app: FastAPI):
 
     print("✅ Conexão com Redis estabelecida com sucesso!")
 
+    # Banco criado antes do desafio-resposta não tem a coluna sign_public_key.
+    # create_all não altera tabelas existentes, então o banco antigo é guardado
+    # como backup e um novo é criado (os usuários se cadastram de novo).
+    _backup_legacy_database()
+
     # Cria tabelas no SQLite se necessário
     Base.metadata.create_all(bind=engine)
 
@@ -31,6 +39,23 @@ async def lifespan(app: FastAPI):
 
     # Evento de Encerramento (Shutdown)
     print("🛑 Encerrando aplicação...")
+
+
+def _backup_legacy_database() -> None:
+    inspector = inspect(engine)
+    if not inspector.has_table("public_keys"):
+        return
+    columns = {c["name"] for c in inspector.get_columns("public_keys")}
+    if "sign_public_key" in columns:
+        return
+
+    db_path = engine.url.database
+    engine.dispose()
+    backup = f"{db_path}.legado-{datetime.now():%Y%m%d-%H%M%S}"
+    os.replace(db_path, backup)
+    print("⚠️  [BANCO ANTIGO] public_keys sem a coluna sign_public_key")
+    print(f"   ├─ Backup salvo em: {backup}")
+    print("   └─ Novo banco criado: os usuários precisam se cadastrar novamente")
 
 
 app = FastAPI(

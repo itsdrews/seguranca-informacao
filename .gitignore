@@ -14,3 +14,12 @@ venv/
 # Node
 node_modules/
 dist/
+
+# Saída do SonarQube
+.scannerwork/
+
+# Estado local dos clientes e do Redis
+*_counters.json
+*.json.tmp
+dump.rdb
+app.db.legado-*
