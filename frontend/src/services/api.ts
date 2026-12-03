@@ -2,7 +2,13 @@ const API_URL = "http://127.0.0.1:8000";
 
 // Tipos das respostas da API
 type UsersResponse = { users: string[] };
-type PublicKeyResponse = { public_key: string; sign_public_key?: string | null };
+export type KeyBundleResponse = {
+  public_key: string;
+  sign_public_key: string | null;
+  prekey_public: string | null;
+  prekey_id: number | null;
+  prekey_signature: string | null;
+};
 type ChallengeResponse = { nonce: string; expires_in: number };
 type TokenResponse = { access_token: string; token_type: string; expires_in: number };
 
@@ -80,11 +86,12 @@ export async function getUsers(): Promise<string[]> {
   return data.users;
 }
 
-// Registra as DUAS chaves públicas (ECDH + ECDSA) de um usuário
+// Registra as DUAS chaves públicas (ECDH + ECDSA) com a prova de posse (R2)
 export async function registerPublicKey(
   userId: string,
   publicKeyBase64: string,
-  signPublicKeyBase64: string
+  signPublicKeyBase64: string,
+  registrationSignatureBase64: string
 ): Promise<void> {
   const response = await fetch(`${API_URL}/keys/${encodeURIComponent(userId)}`, {
     method: "POST",
@@ -92,6 +99,7 @@ export async function registerPublicKey(
     body: JSON.stringify({
       public_key: publicKeyBase64,
       sign_public_key: signPublicKeyBase64,
+      registration_signature: registrationSignatureBase64,
     }),
   });
 
@@ -104,8 +112,8 @@ export async function registerPublicKey(
   }
 }
 
-// Consulta a chave pública ECDH de um usuário (exige token)
-export async function getPublicKey(userId: string): Promise<string | null> {
+// Consulta as chaves públicas de um usuário: identidade, assinatura e pré-chave
+export async function getKeyBundle(userId: string): Promise<KeyBundleResponse | null> {
   const response = await fetch(`${API_URL}/keys/${encodeURIComponent(userId)}`, {
     headers: authHeaders(),
   });
@@ -115,11 +123,32 @@ export async function getPublicKey(userId: string): Promise<string | null> {
   }
 
   if (!response.ok) {
-    throw new HttpError(response.status, `Erro ao consultar chave pública: ${response.status}`);
+    throw new HttpError(response.status, `Erro ao consultar chaves: ${response.status}`);
   }
 
-  const data: PublicKeyResponse = await response.json();
-  return data.public_key;
+  return response.json();
+}
+
+// Publica uma pré-chave assinada (R7). Exige token do próprio dono.
+export async function publishPrekey(
+  userId: string,
+  prekeyPublic: string,
+  prekeyId: number,
+  prekeySignature: string
+): Promise<void> {
+  const response = await fetch(`${API_URL}/keys/${encodeURIComponent(userId)}/prekey`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify({
+      prekey_public: prekeyPublic,
+      prekey_id: prekeyId,
+      prekey_signature: prekeySignature,
+    }),
+  });
+
+  if (!response.ok) {
+    throw new HttpError(response.status, `Erro ao publicar pré-chave: ${response.status}`);
+  }
 }
 
 // Logout: revoga o token e apaga histórico/pendências no servidor

@@ -82,18 +82,36 @@ uv run cli_chat.py alice
 uv run cli_chat.py bob
 ```
 
-Ao iniciar, o cliente deposita a chave pública no servidor e mostra os comandos:
+Ao iniciar, o cliente pede a senha das chaves locais (Enter = sem senha; ou
+defina a variável `VORCAR_SENHA`), cadastra as chaves públicas, autentica por
+desafio-resposta, publica uma pré-chave assinada e mostra os comandos:
 
 ```
-/keys                  - Lista usuários e chaves do servidor
-/chat <user1> <user2>  - Inicia chat com um ou mais destinatários (1:N)
-/status                - Exibe destinatários e sessões ativas
+/keys                  - Lista usuários e o estado das chaves
+/chat <u1> [u2 ...]    - Conversa privada ou em grupo
+/verificar <usuario>   - Mostra o número de segurança (comparar fora do sistema)
+/confirmar <usuario>   - Marca o contato como verificado
+/confiar <usuario>     - Aceita a NOVA chave de um contato (após confirmar)
+/rotacionar            - Troca as próprias chaves
+/prekey                - Publica uma nova pré-chave
+/status                - Destinatários, pré-chaves e contatos
 /ajuda                 - Exibe a ajuda
 /sair                  - Encerra o chat
 ```
 
-Fluxo típico: no terminal da Alice, `/chat bob` e comece a digitar. As chaves
-privadas ficam em `alice_private.pem` / `bob_private.pem` (não versionados).
+Fluxo típico: no terminal da Alice, `/chat bob` e comece a digitar; para um
+grupo, `/chat bob carol`. Arquivos locais de cada usuário (não versionados):
+
+| Arquivo | Conteúdo |
+|---|---|
+| `alice_private.pem` / `alice_sign.pem` | chaves de identidade (ECDH) e de assinatura (ECDSA) |
+| `alice_prekeys.json` | as 3 pré-chaves mais recentes |
+| `alice_contatos.json` | chaves fixadas dos contatos e se foram verificadas |
+| `alice_counters.json` | contadores anti-replay |
+| `alice_evidencias.jsonl` | mensagens recebidas com a assinatura do remetente |
+
+Para provar a autoria de uma mensagem recebida (não-repúdio), qualquer pessoa
+pode rodar `uv run verificar_evidencia.py bob_evidencias.jsonl`.
 
 ### Passo 5b — Usar o frontend web
 

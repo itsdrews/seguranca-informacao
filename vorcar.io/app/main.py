@@ -5,7 +5,7 @@ import os
 
 from database import Base, engine
 from fastapi import FastAPI
-from sqlalchemy import inspect
+from sqlalchemy import inspect, text
 from fastapi.middleware.cors import CORSMiddleware
 from redis_client import check_redis_connection
 from routers.auth_router import router as auth_router
@@ -27,9 +27,9 @@ async def lifespan(app: FastAPI):
 
     print("✅ Conexão com Redis estabelecida com sucesso!")
 
-    # Banco criado antes do desafio-resposta não tem a coluna sign_public_key.
-    # create_all não altera tabelas existentes, então o banco antigo é guardado
-    # como backup e um novo é criado (os usuários se cadastram de novo).
+    # create_all não altera tabelas existentes:
+    #  - banco anterior ao desafio-resposta (sem sign_public_key) vira backup;
+    #  - banco sem as colunas da pré-chave (R7) recebe as colunas novas.
     _backup_legacy_database()
 
     # Cria tabelas no SQLite se necessário
@@ -41,21 +41,39 @@ async def lifespan(app: FastAPI):
     print("🛑 Encerrando aplicação...")
 
 
+PREKEY_COLUMNS = {
+    "prekey_public": "BLOB",
+    "prekey_id": "INTEGER",
+    "prekey_signature": "BLOB",
+}
+
+
 def _backup_legacy_database() -> None:
     inspector = inspect(engine)
     if not inspector.has_table("public_keys"):
         return
     columns = {c["name"] for c in inspector.get_columns("public_keys")}
-    if "sign_public_key" in columns:
+
+    if "sign_public_key" not in columns:
+        db_path = engine.url.database
+        engine.dispose()
+        backup = f"{db_path}.legado-{datetime.now():%Y%m%d-%H%M%S}"
+        os.replace(db_path, backup)
+        print("⚠️  [BANCO ANTIGO] public_keys sem a coluna sign_public_key")
+        print(f"   ├─ Backup salvo em: {backup}")
+        print("   └─ Novo banco criado: os usuários precisam se cadastrar novamente")
         return
 
-    db_path = engine.url.database
-    engine.dispose()
-    backup = f"{db_path}.legado-{datetime.now():%Y%m%d-%H%M%S}"
-    os.replace(db_path, backup)
-    print("⚠️  [BANCO ANTIGO] public_keys sem a coluna sign_public_key")
-    print(f"   ├─ Backup salvo em: {backup}")
-    print("   └─ Novo banco criado: os usuários precisam se cadastrar novamente")
+    # Colunas da pré-chave (R7) são opcionais: dá para acrescentar sem perder dados
+    missing = [c for c in PREKEY_COLUMNS if c not in columns]
+    if missing:
+        with engine.begin() as conn:
+            for column in missing:
+                conn.execute(text(
+                    f"ALTER TABLE public_keys ADD COLUMN {column} {PREKEY_COLUMNS[column]}"
+                ))
+        print(f"🔧 [BANCO ATUALIZADO] colunas adicionadas: {', '.join(missing)}")
+        print("   └─ Cada usuário publica a sua pré-chave no próximo login")
 
 
 app = FastAPI(

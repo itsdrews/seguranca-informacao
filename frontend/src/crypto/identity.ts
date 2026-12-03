@@ -1,17 +1,25 @@
 import { exportPublicKey, generateKeyPair, type ECDHKeyPair } from "./ecdh";
 import {
+  getKeyBundle,
+  publishPrekey,
   registerPublicKey,
   requestChallenge,
   setAuthToken,
   verifyChallenge,
 } from "../services/api";
 import { fingerprint, keyLog } from "./keyLog";
+import { ecdsaSign, prekeyMessage, registrationMessage } from "./protocol";
 
 const DB_NAME = "chat-seguro-keys";
 const STORE_NAME = "identities";
 
 // Prefixo da mensagem assinada: IDÊNTICO ao CONTEXT do auth_router.py
 const AUTH_CONTEXT = "vorcar-auth-v1";
+
+// R7: pré-chaves guardadas (a atual + 2 anteriores), igual ao CLI
+const PREKEYS_KEPT = 3;
+
+export type Prekey = { id: number; keyPair: CryptoKeyPair };
 
 // Identidade completa: ECDH (sigilo) + ECDSA (autenticação).
 // Dois pares porque a Web Crypto não deixa uma chave ECDH assinar.
@@ -83,6 +91,50 @@ async function saveIdentity(userId: string, identity: Identity): Promise<void> {
  * Busca a identidade salva no navegador. Registros no formato antigo
  * (só ECDH, sem par de assinatura) são tratados como inexistentes.
  */
+async function readValue<T>(key: string): Promise<T | undefined> {
+  const db = await openDatabase();
+
+  try {
+    return await new Promise<T | undefined>((resolve, reject) => {
+      const request = db.transaction(STORE_NAME, "readonly").objectStore(STORE_NAME).get(key);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function writeValue(key: string, value: unknown): Promise<void> {
+  const db = await openDatabase();
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction(STORE_NAME, "readwrite");
+      transaction.objectStore(STORE_NAME).put(value, key);
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+// Pré-chaves ficam no mesmo store, sob a chave "<usuario>::prekeys"
+export async function getPrekeys(userId: string): Promise<Prekey[]> {
+  return (await readValue<Prekey[]>(`${userId}::prekeys`)) ?? [];
+}
+
+/** Chaves públicas próprias em DER (para o número de segurança). */
+export async function ownPublicKeys(userId: string): Promise<{ ik: Uint8Array; sk: Uint8Array }> {
+  const identity = await getSavedIdentity(userId);
+  if (!identity) throw new Error("Identidade local não encontrada.");
+  return {
+    ik: new Uint8Array(await exportPublicKey(identity.ecdh.publicKey)),
+    sk: new Uint8Array(await crypto.subtle.exportKey("spki", identity.sign.publicKey)),
+  };
+}
+
 export async function getSavedIdentity(userId: string): Promise<Identity | null> {
   const db = await openDatabase();
 
@@ -164,7 +216,40 @@ export async function authenticate(userId: string): Promise<string> {
     "Token de sessão     : guardado apenas em memória",
   ]);
 
+  // R7: nova pré-chave assinada a cada login
+  await rotatePrekey(userId, identity);
+
   return token;
+}
+
+/**
+ * R7: gera e publica uma pré-chave ECDH assinada e descarta as mais antigas.
+ * Mensagens cifradas com uma pré-chave descartada não podem mais ser lidas.
+ */
+async function rotatePrekey(userId: string, identity: Identity): Promise<void> {
+  const bundle = await getKeyBundle(userId);
+  const stored = await getPrekeys(userId);
+  const newId = Math.max(bundle?.prekey_id ?? 0, ...stored.map((p) => p.id), 0) + 1;
+
+  const keyPair = await generateKeyPair();
+  const spkDer = new Uint8Array(await exportPublicKey(keyPair.publicKey));
+  const signature = await ecdsaSign(identity.sign.privateKey, prekeyMessage(userId, newId, spkDer));
+
+  await publishPrekey(userId, toB64(spkDer), newId, toB64(signature));
+
+  const all = [...stored, { id: newId, keyPair }].sort((a, b) => a.id - b.id);
+  const kept = all.slice(-PREKEYS_KEPT);
+  const discarded = all.slice(0, -PREKEYS_KEPT).map((p) => p.id);
+  await writeValue(`${userId}::prekeys`, kept);
+
+  keyLog(userId, `[PRÉ-CHAVE ${newId} PUBLICADA] ECDH assinada (R7)`, [
+    `Fingerprint       : ${await fingerprint(spkDer)}`,
+    "Assinatura ECDSA  : feita com a chave de assinatura",
+    `Guardadas         : ${kept.map((p) => p.id).join(", ")}`,
+    discarded.length
+      ? `Descartadas       : ${discarded.join(", ")} -> mensagens antigas cifradas com elas não podem mais ser lidas (sigilo futuro)`
+      : "Descartadas       : nenhuma",
+  ]);
 }
 
 /**
@@ -183,13 +268,20 @@ export async function registerNewIdentity(userId: string): Promise<void> {
     `ECDSA pública (fp) : ${await fingerprint(signPublic)}`,
   ]);
 
-  await registerPublicKey(userId, toB64(ecdhPublic), toB64(signPublic));
+  // R2: prova de posse da chave de assinatura, amarrando-a à chave ECDH
+  const registrationSignature = await ecdsaSign(
+    identity.sign.privateKey,
+    registrationMessage(userId, new Uint8Array(ecdhPublic), new Uint8Array(signPublic))
+  );
+
+  await registerPublicKey(userId, toB64(ecdhPublic), toB64(signPublic), toB64(registrationSignature));
 
   // Só grava localmente DEPOIS de o servidor aceitar o cadastro
   await saveIdentity(userId, identity);
 
   keyLog(userId, "[2. CHAVES PÚBLICAS DEPOSITADAS] no servidor", [
     `POST /keys/${userId} -> OK`,
+    "Prova de posse: assinatura de cadastro com a chave ECDSA (R2)",
   ]);
 
   await authenticate(userId);

@@ -1,50 +1,46 @@
+"""
+cli_chat.py - Cliente de terminal do Chat E2E (protocolo v2).
+
+Chaves de cada usuário (todas P-256):
+  IK  - ECDH de identidade (fixa)            -> <usuario>_private.pem
+  SK  - ECDSA de assinatura (fixa)           -> <usuario>_sign.pem
+  SPK - pré-chave ECDH assinada (rotativa)   -> <usuario>_prekeys.json
+  EK  - chave ECDH efêmera (só em memória, uma por conversa e execução)
+
+Arquivos de estado (todos locais, fora do git):
+  <usuario>_counters.json   contadores anti-replay (R4)
+  <usuario>_contatos.json   chaves fixadas dos contatos (R3)
+  <usuario>_evidencias.jsonl mensagens recebidas com assinatura (R6)
+
+As chaves privadas podem ser protegidas por senha (R7): variável de ambiente
+VORCAR_SENHA ou pergunta no terminal.
+"""
+
 import asyncio
 import base64
 from datetime import datetime
+import getpass
+import hashlib
 import json
 import os
 import sys
-from Crypto.Hash import SHA256
+import uuid
+
+from Crypto.Protocol.DH import key_agreement
 from Crypto.PublicKey import ECC
-from Crypto.Signature import DSS
 import requests
 import websockets
 
 from crypto.blowfish import BlowfishCipher
 from crypto.hmac import MessageAuthenticator
-from crypto.kdf import KeyDerivator
-
-import hashlib
+from crypto import protocol as P
 
 HTTP_URL = "http://localhost:8000"
+WS_URL = "ws://localhost:8000/ws"
 AUTH_CONTEXT = "vorcar-auth-v1"   # igual ao CONTEXT do auth_router.py
 
-# R4: versão do formato do pacote e rótulo do HMAC (igual em messageCrypto.ts)
-PACKET_VERSION = 1
-MAC_LABEL = b"chat-e2e-mac-v1"
-
-
-def _field(data: bytes) -> bytes:
-  """Campo com prefixo de 2 bytes de tamanho: evita ambiguidade entre campos."""
-  return len(data).to_bytes(2, "big") + data
-
-
-def mac_input(sender: str, recipient: str, ctr: int, iv: bytes,
-              ciphertext: bytes) -> bytes:
-  """Dados autenticados pelo HMAC (R4).
-
-  Inclui DIREÇÃO (remetente -> destinatário) e CONTADOR, além de IV e cifra:
-    - pacote refletido (alice->bob devolvido como bob->alice) não confere;
-    - pacote repetido traz um contador já aceito e é rejeitado.
-  """
-  return (
-      _field(MAC_LABEL)
-      + _field(sender.encode("utf-8"))
-      + _field(recipient.encode("utf-8"))
-      + ctr.to_bytes(8, "big")
-      + iv
-      + ciphertext
-  )
+PREKEYS_KEPT = 3   # pré-chaves guardadas (a atual + 2 anteriores)
+PEM_PROTECTION = "PBKDF2WithHMAC-SHA512AndAES256-CBC"
 
 
 def fp(data: bytes) -> str:
@@ -54,114 +50,178 @@ def fp(data: bytes) -> str:
   return ":".join(h[i:i + 4] for i in range(0, 16, 4))
 
 
+def b64(data: bytes) -> str:
+  return base64.b64encode(data).decode("ascii")
+
+
+def der(key: ECC.EccKey) -> bytes:
+  return key.public_key().export_key(format="DER")
+
+
+def ecdh(private: ECC.EccKey, public: ECC.EccKey) -> bytes:
+  return key_agreement(eph_priv=private, eph_pub=public, kdf=lambda s: s)
+
+
+def import_public_p256(raw: bytes) -> ECC.EccKey:
+  key = ECC.import_key(raw)
+  if key.has_private() or key.curve != "NIST P-256":
+    raise ValueError("chave pública P-256 inválida")
+  return key
+
+
 def klog(user: str, title: str, lines: list[str]):
   print(f"\r[🔐 {user}] {title}")
   for i, ln in enumerate(lines):
     print(f"   {'└─' if i == len(lines) - 1 else '├─'} {ln}")
   print("> ", end="", flush=True)
-WS_URL = "ws://localhost:8000/ws"
+
+
+class KeyChangedError(ValueError):
+  """A chave de um contato não confere com a que foi fixada (R3)."""
+
+
+def get_passphrase() -> str | None:
+  """R7: senha das chaves locais (vazia = arquivos sem proteção)."""
+  if "VORCAR_SENHA" in os.environ:
+    return os.environ["VORCAR_SENHA"] or None
+  if sys.stdin.isatty():
+    senha = getpass.getpass("🔑 Senha das chaves locais (Enter = sem senha): ")
+    return senha or None
+  return None
 
 
 class ChatClient:
 
-  def __init__(self, user_id: str):
+  def __init__(self, user_id: str, passphrase: str | None = None):
     self.user_id = user_id
+    self.passphrase = passphrase
 
-    # Chave Privada Persistente
-    self.private_key = self._load_or_create_identity_key()
-    self.public_key = self.private_key.public_key()
-
-    self.derivator = KeyDerivator(key_len=16)
     self.cipher = BlowfishCipher()
     self.authenticator = MessageAuthenticator()
 
-    # Dicionário de sessões ativas: { recipient_id: (cipher_key, mac_key) }
-    self.sessions: dict[str, tuple[bytes, bytes]] = {}
-    # Conjunto de destinatários ativos da conversa atual
+    # Chaves de identidade e de assinatura (persistentes)
+    self.private_key = self._load_or_create_key(
+        f"{user_id}_private.pem", "[1. CHAVE CRIADA] Par ECDH P-256 (identidade)",
+        "acordo de chaves (sigilo)")
+    self.public_key = self.private_key.public_key()
+    self.sign_key = self._load_or_create_key(
+        f"{user_id}_sign.pem", "[1b. CHAVE DE ASSINATURA] Par ECDSA P-256",
+        "desafio-resposta, cadastro, pré-chave e assinatura das mensagens")
+
+    # R7: pré-chaves assinadas { id: chave privada }
+    self.prekeys_file = f"{user_id}_prekeys.json"
+    self.prekeys: dict[int, ECC.EccKey] = self._load_prekeys()
+
+    # Sessões: envio usa a efêmera própria; recebimento, a do remetente
+    self.send_sessions: dict[str, dict] = {}
+    self.recv_sessions: dict[tuple[str, str, int], tuple[bytes, bytes]] = {}
+
     self.active_recipients: set[str] = set()
 
-    # R4: contadores por sentido, persistidos em disco
-    # send["dest|fp(K_mac)"] = último ENVIADO; recv["rem|fp(K_mac)"] = último ACEITO
-    # Indexar pela chave de sessão faz os contadores recomeçarem sozinhos
-    # quando uma das identidades muda (pacotes antigos já falham no HMAC).
-    self.counters_file = f"{self.user_id}_counters.json"
-    self.counters = self._load_counters()
+    # R4: contadores por chave de sessão
+    self.counters_file = f"{user_id}_counters.json"
+    self.counters = self._load_json(self.counters_file, {"send": {}, "recv": {}})
 
-    # Chave de ASSINATURA (ECDSA): usada só no desafio-resposta
-    self.sign_key = self._load_or_create_sign_key()
-    # Sessão HTTP que carregará o "Authorization: Bearer <token>"
+    # R3: chaves fixadas dos contatos
+    self.contacts_file = f"{user_id}_contatos.json"
+    self.contacts: dict[str, dict] = self._load_json(self.contacts_file, {})
+
+    # R6: evidências de autoria
+    self.evidence_file = f"{user_id}_evidencias.jsonl"
+
     self.http = requests.Session()
     self.token: str | None = None
 
-  def _load_counters(self) -> dict[str, dict[str, int]]:
-    if os.path.exists(self.counters_file):
-      with open(self.counters_file, "rt") as f:
+  # ---------------- arquivos ----------------
+
+  @staticmethod
+  def _load_json(path: str, default):
+    if os.path.exists(path):
+      with open(path, "rt", encoding="utf-8") as f:
         data = json.load(f)
-      return {"send": data.get("send", {}), "recv": data.get("recv", {})}
-    return {"send": {}, "recv": {}}
+      if isinstance(default, dict):
+        return {**default, **data}
+      return data
+    return json.loads(json.dumps(default))
+
+  @staticmethod
+  def _save_json(path: str, data) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "wt", encoding="utf-8") as f:
+      json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+  def _export_pem(self, key: ECC.EccKey) -> str:
+    if self.passphrase:
+      return key.export_key(format="PEM", passphrase=self.passphrase,
+                            protection=PEM_PROTECTION)
+    return key.export_key(format="PEM")
+
+  def _import_pem(self, pem: str, origem: str) -> ECC.EccKey:
+    encrypted = "ENCRYPTED" in pem
+    if encrypted and not self.passphrase:
+      raise PermissionError(f"{origem} está protegido por senha (defina VORCAR_SENHA).")
+    try:
+      return ECC.import_key(pem, passphrase=self.passphrase if encrypted else None)
+    except ValueError:
+      raise PermissionError(f"senha incorreta para {origem}.")
+
+  def _load_or_create_key(self, filename: str, title: str, uso: str) -> ECC.EccKey:
+    if os.path.exists(filename):
+      with open(filename, "rt") as f:
+        pem = f.read()
+      key = self._import_pem(pem, filename)
+      if self.passphrase and "ENCRYPTED" not in pem:
+        with open(filename, "wt") as f:
+          f.write(self._export_pem(key))
+        origem = f"CARREGADA de {filename} e regravada PROTEGIDA por senha (R7)"
+      else:
+        origem = f"CARREGADA de {filename}"
+    else:
+      key = ECC.generate(curve="p256")
+      with open(filename, "wt") as f:
+        f.write(self._export_pem(key))
+      origem = f"CRIADA agora e salva em {filename}"
+    klog(self.user_id, title, [
+        f"Origem             : {origem}",
+        f"Proteção do arquivo: {'senha (PBKDF2 + AES-256)' if self.passphrase else 'SEM senha'}",
+        f"Uso                : {uso}",
+        f"Chave pública (fp) : {fp(der(key))}",
+    ])
+    return key
+
+  def _load_prekeys(self) -> dict[int, ECC.EccKey]:
+    data = self._load_json(self.prekeys_file, {"items": []})
+    return {
+        int(item["id"]): self._import_pem(item["pem"], self.prekeys_file)
+        for item in data["items"]
+    }
+
+  def _save_prekeys(self) -> None:
+    items = [{"id": i, "pem": self._export_pem(k)} for i, k in sorted(self.prekeys.items())]
+    self._save_json(self.prekeys_file, {"items": items})
 
   def _save_counters(self) -> None:
-    tmp = self.counters_file + ".tmp"
-    with open(tmp, "wt") as f:
-      json.dump(self.counters, f)
-    os.replace(tmp, self.counters_file)
+    self._save_json(self.counters_file, self.counters)
 
-  def _load_or_create_identity_key(self) -> ECC.EccKey:
-    key_filename = f"{self.user_id}_private.pem"
-    if os.path.exists(key_filename):
-      with open(key_filename, "rt") as f:
-        key = ECC.import_key(f.read())
-      origem = f"CARREGADA de {key_filename} (identidade já existente)"
-    else:
-      key = ECC.generate(curve="p256")
-      with open(key_filename, "wt") as f:
-        f.write(key.export_key(format="PEM"))
-      origem = f"CRIADA agora e salva em {key_filename}"
-    pub_der = key.public_key().export_key(format="DER")
-    klog(self.user_id, "[1. CHAVE CRIADA] Par de chaves ECDH P-256 (identidade)", [
-        f"Origem              : {origem}",
-        f"Chave privada       : permanece SOMENTE neste cliente (nunca enviada)",
-        f"Chave pública (fp)  : {fp(pub_der)}",
-    ])
-    return key
+  def _save_contacts(self) -> None:
+    self._save_json(self.contacts_file, self.contacts)
 
-  def _load_or_create_sign_key(self) -> ECC.EccKey:
-    key_filename = f"{self.user_id}_sign.pem"
-    if os.path.exists(key_filename):
-      with open(key_filename, "rt") as f:
-        key = ECC.import_key(f.read())
-      origem = f"CARREGADA de {key_filename}"
-    else:
-      key = ECC.generate(curve="p256")
-      with open(key_filename, "wt") as f:
-        f.write(key.export_key(format="PEM"))
-      origem = f"CRIADA agora e salva em {key_filename}"
-    klog(self.user_id, "[1b. CHAVE DE ASSINATURA] Par ECDSA P-256 (autenticação)", [
-        f"Origem              : {origem}",
-        "Uso                 : SOMENTE assinar desafios (não cifra, não deriva)",
-        f"Chave pública (fp)  : {fp(key.public_key().export_key(format='DER'))}",
-    ])
-    return key
+  # ---------------- cadastro e autenticação ----------------
 
   def sign_challenge(self, nonce: bytes) -> bytes:
     msg = f"{AUTH_CONTEXT}|{self.user_id}|".encode("utf-8") + nonce
-    # "fips-186-3" com encoding padrão = r||s (64 bytes), mesmo formato da Web Crypto
-    return DSS.new(self.sign_key, "fips-186-3").sign(SHA256.new(msg))
+    return P.ecdsa_sign(self.sign_key, msg)
 
   def login(self) -> None:
-    resp = self.http.post(
-        f"{HTTP_URL}/auth/challenge", json={"user_id": self.user_id}
-    )
+    resp = self.http.post(f"{HTTP_URL}/auth/challenge", json={"user_id": self.user_id})
     resp.raise_for_status()
     nonce_b64 = resp.json()["nonce"]
     nonce = base64.b64decode(nonce_b64)
-
     signature = self.sign_challenge(nonce)
 
     resp = self.http.post(f"{HTTP_URL}/auth/verify", json={
-        "user_id": self.user_id,
-        "nonce": nonce_b64,
-        "signature": base64.b64encode(signature).decode("ascii"),
+        "user_id": self.user_id, "nonce": nonce_b64, "signature": b64(signature),
     })
     if resp.status_code == 401:
       raise PermissionError(
@@ -169,7 +229,6 @@ class ChatClient:
           f"à cadastrada para '{self.user_id}'."
       )
     resp.raise_for_status()
-
     data = resp.json()
     self.token = data["access_token"]
     self.http.headers["Authorization"] = f"Bearer {self.token}"
@@ -180,13 +239,18 @@ class ChatClient:
         f"Token de sessão      : válido por {data['expires_in']} s (valor não exibido)",
     ])
 
+  def _deposit_body(self, ik: ECC.EccKey, sk: ECC.EccKey) -> dict:
+    ik_der, sk_der = der(ik), der(sk)
+    return {
+        "public_key": b64(ik_der),
+        "sign_public_key": b64(sk_der),
+        "registration_signature": b64(
+            P.ecdsa_sign(sk, P.registration_message(self.user_id, ik_der, sk_der))),
+    }
+
   def deposit_public_key(self) -> None:
-    ecdh_der = self.public_key.export_key(format="DER")
-    sign_der = self.sign_key.public_key().export_key(format="DER")
-    resp = self.http.post(f"{HTTP_URL}/keys/{self.user_id}", json={
-        "public_key": base64.b64encode(ecdh_der).decode("ascii"),
-        "sign_public_key": base64.b64encode(sign_der).decode("ascii"),
-    })
+    resp = self.http.post(f"{HTTP_URL}/keys/{self.user_id}",
+                          json=self._deposit_body(self.private_key, self.sign_key))
     if resp.status_code == 409:
       klog(self.user_id, "[2. CADASTRO] usuário já existe no servidor", [
           "Nada a depositar sem token; seguindo para o desafio-resposta",
@@ -194,153 +258,360 @@ class ChatClient:
       return
     resp.raise_for_status()
     klog(self.user_id, "[2. CHAVES PÚBLICAS DEPOSITADAS] no servidor", [
-        f"POST /keys/{self.user_id} -> HTTP {resp.status_code}",
-        f"ECDH  (fp) : {fp(ecdh_der)}",
-        f"ECDSA (fp) : {fp(sign_der)}",
+        f"POST /keys/{self.user_id} -> HTTP {resp.status_code} ({resp.json()['status']})",
+        f"ECDH  (fp) : {fp(der(self.private_key))}",
+        f"ECDSA (fp) : {fp(der(self.sign_key))}",
+        "Prova de posse: assinatura de cadastro com a chave ECDSA (R2)",
     ])
 
+  def publish_prekey(self) -> None:
+    """R7: nova pré-chave a cada login; guarda só as PREKEYS_KEPT mais novas."""
+    server_id = 0
+    resp = self.http.get(f"{HTTP_URL}/keys/{self.user_id}")
+    if resp.status_code == 200:
+      server_id = resp.json().get("prekey_id") or 0
+    new_id = max([server_id, *self.prekeys.keys()]) + 1
+
+    spk = ECC.generate(curve="p256")
+    spk_der = der(spk)
+    signature = P.ecdsa_sign(self.sign_key, P.prekey_message(self.user_id, new_id, spk_der))
+    resp = self.http.post(f"{HTTP_URL}/keys/{self.user_id}/prekey", json={
+        "prekey_public": b64(spk_der), "prekey_id": new_id,
+        "prekey_signature": b64(signature),
+    })
+    resp.raise_for_status()
+
+    self.prekeys[new_id] = spk
+    descartadas = sorted(self.prekeys)[:-PREKEYS_KEPT]
+    for old in descartadas:
+      del self.prekeys[old]
+    self._save_prekeys()
+
+    klog(self.user_id, f"[PRÉ-CHAVE {new_id} PUBLICADA] ECDH assinada (R7)", [
+        f"Fingerprint        : {fp(spk_der)}",
+        f"Assinatura ECDSA   : feita com a chave de assinatura (fp {fp(der(self.sign_key))})",
+        f"Guardadas          : {', '.join(map(str, sorted(self.prekeys)))}",
+        (f"Descartadas        : {', '.join(map(str, descartadas))} -> mensagens antigas "
+         "cifradas com elas não podem mais ser lidas (sigilo futuro)")
+        if descartadas else "Descartadas        : nenhuma",
+    ])
+
+  def rotate_keys(self) -> None:
+    """R2: troca as chaves de identidade e de assinatura."""
+    new_ik, new_sk = ECC.generate(curve="p256"), ECC.generate(curve="p256")
+    body = self._deposit_body(new_ik, new_sk)
+    body["rotation_signature"] = b64(P.ecdsa_sign(
+        self.sign_key,
+        P.rotation_message(self.user_id, der(new_ik), der(new_sk))))
+    resp = self.http.post(f"{HTTP_URL}/keys/{self.user_id}", json=body)
+    if resp.status_code != 201:
+      klog(self.user_id, "⛔ [TROCA DE CHAVES RECUSADA]", [
+          f"HTTP {resp.status_code}: {resp.json().get('detail')}",
+      ])
+      return
+
+    old_ik_fp, old_sk_fp = fp(der(self.private_key)), fp(der(self.sign_key))
+    self.private_key, self.public_key, self.sign_key = new_ik, new_ik.public_key(), new_sk
+    for filename, key in ((f"{self.user_id}_private.pem", new_ik),
+                          (f"{self.user_id}_sign.pem", new_sk)):
+      with open(filename, "wt") as f:
+        f.write(self._export_pem(key))
+    self.prekeys.clear()
+    self.send_sessions.clear()
+    self.recv_sessions.clear()
+    klog(self.user_id, "🔄 [TROCA DE CHAVES ACEITA] (R2)", [
+        f"ECDH  : {old_ik_fp} -> {fp(der(new_ik))}",
+        f"ECDSA : {old_sk_fp} -> {fp(der(new_sk))}",
+        "Autorização: assinatura da chave ANTIGA + token do dono",
+        "Os contatos vão receber o alerta de chave alterada (R3)",
+    ])
+    self.publish_prekey()
+
+  # ---------------- R3: chaves dos contatos ----------------
+
   def fetch_server_keys_list(self) -> list[str]:
-    """Consulta no servidor a lista de todos os usuários com chave cadastrada."""
     try:
       resp = self.http.get(f"{HTTP_URL}/keys/")
       if resp.status_code == 200:
-        users = resp.json().get("users", [])
-        return [u for u in users if u != self.user_id]
+        return [u for u in resp.json().get("users", []) if u != self.user_id]
     except Exception as e:
       print(f"❌ Erro ao consultar servidor: {e}")
     return []
 
-  def fetch_peer_key(self, peer_id: str) -> ECC.EccKey | None:
-    try:
-      resp = self.http.get(f"{HTTP_URL}/keys/{peer_id}")
-      if resp.status_code == 200:
-        raw_bytes = base64.b64decode(resp.json()["public_key"])
-        return ECC.import_key(raw_bytes)
-    except Exception:
-      pass
-    return None
+  def fetch_bundle(self, peer: str, *, trust_new: bool = False) -> dict:
+    """Busca as chaves de 'peer' e confere com as fixadas (TOFU)."""
+    resp = self.http.get(f"{HTTP_URL}/keys/{peer}")
+    if resp.status_code != 200:
+      raise ValueError(f"chaves de '{peer}' indisponíveis (HTTP {resp.status_code}).")
+    data = resp.json()
+    ik_der = base64.b64decode(data["public_key"])
+    sk_der = base64.b64decode(data["sign_public_key"])
+    ik_full, sk_full = P.fingerprint_full(ik_der), P.fingerprint_full(sk_der)
 
-  def init_session_for(self, peer_id: str) -> bool:
-    """Executa ECDH + HKDF para um destinatário específico."""
-    peer_pkey = self.fetch_peer_key(peer_id)
-    if peer_pkey:
-      from Crypto.Protocol.DH import key_agreement
-
-      def _raw(secret: bytes) -> bytes:
-        return secret
-
-      shared_secret = key_agreement(
-          eph_priv=self.private_key, eph_pub=peer_pkey, kdf=_raw
-      )
-      cipher_key, mac_key = self.derivator.derive(shared_secret)
-      novo = peer_id not in self.sessions
-      self.sessions[peer_id] = (cipher_key, mac_key)
-      par = " <-> ".join(sorted([self.user_id, peer_id]))
-      klog(self.user_id, f"[3. CHAVE COMPARTILHADA] Sessão par-a-par {par}", [
-          f"Chave pública de '{peer_id}' obtida do servidor (fp {fp(peer_pkey.export_key(format='DER'))})",
-          f"ECDH(priv {self.user_id}, pub {peer_id}) -> segredo de {len(shared_secret)} bytes",
-          f"Segredo compartilhado (fp) : {fp(shared_secret)}",
-          f"HKDF-SHA256 -> K_cifra Blowfish (fp) : {fp(cipher_key)}",
-          f"HKDF-SHA256 -> K_mac   HMAC     (fp) : {fp(mac_key)}",
-          ("Sessão NOVA neste cliente" if novo else "Sessão re-derivada")
-          + " | o segredo é DETERMINÍSTICO: mesmo par de identidades => mesmo segredo",
-          f"Evidência: '{peer_id}' deve exibir os MESMOS fingerprints do lado dele",
+    pinned = self.contacts.get(peer)
+    if pinned is None or trust_new:
+      self.contacts[peer] = {
+          "ik": ik_full, "sk": sk_full, "ik_der": b64(ik_der), "sk_der": b64(sk_der),
+          "verificado": False, "alterado": False,
+          "fixado_em": datetime.now().isoformat(timespec="seconds"),
+      }
+      self._save_contacts()
+      klog(self.user_id, f"[CONTATO {'RE-FIXADO' if pinned else 'NOVO'}] '{peer}' (R3)", [
+          f"ECDH  (fp) : {fp(ik_der)}",
+          f"ECDSA (fp) : {fp(sk_der)}",
+          "Chaves FIXADAS neste cliente (não verificadas). "
+          f"Use /verificar {peer} para comparar o número de segurança",
       ])
-      return True
-    return False
+    elif pinned["ik"] != ik_full or pinned["sk"] != sk_full:
+      self._forget_sessions(peer)
+      pinned["alterado"] = True
+      self._save_contacts()
+      klog(self.user_id, f"⚠️ [CHAVE DE CONTATO MUDOU] '{peer}' (R3)", [
+          f"Fixada  : ECDH {pinned['ik'][:16]}… / ECDSA {pinned['sk'][:16]}…",
+          f"Servidor: ECDH {ik_full[:16]}… / ECDSA {sk_full[:16]}…",
+          "Envio e recebimento BLOQUEADOS para este contato",
+          f"Confirme com '{peer}' por outro canal e use /confiar {peer}",
+      ])
+      raise KeyChangedError(f"a chave de '{peer}' mudou; use /confiar {peer} após confirmar.")
 
-  def encrypt_for(self, recipient_id: str, message: str) -> str:
-    if recipient_id not in self.sessions:
-      if not self.init_session_for(recipient_id):
-        raise ValueError(
-            f"Não foi possível estabelecer sessão com '{recipient_id}'"
-        )
+    if pinned and pinned.get("alterado") and not trust_new:
+      raise KeyChangedError(f"'{peer}' está bloqueado por troca de chave; use /confiar {peer}.")
 
-    cipher_key, mac_key = self.sessions[recipient_id]
-    timestamp_str = datetime.now().strftime("%H:%M:%S")
+    bundle = {"ik_der": ik_der, "sk_der": sk_der, "ik": import_public_p256(ik_der),
+              "spk_id": data.get("prekey_id"), "spk_der": None, "spk": None}
+    if data.get("prekey_public"):
+      spk_der = base64.b64decode(data["prekey_public"])
+      sig = base64.b64decode(data["prekey_signature"])
+      if not P.ecdsa_verify(sk_der, P.prekey_message(peer, bundle["spk_id"], spk_der), sig):
+        klog(self.user_id, f"⛔ [PRÉ-CHAVE INVÁLIDA] '{peer}'", [
+            f"Pré-chave {bundle['spk_id']} sem assinatura válida da chave fixada de '{peer}'",
+            "Possível adulteração pelo servidor: sessão NÃO criada",
+        ])
+        raise ValueError(f"pré-chave de '{peer}' com assinatura inválida.")
+      bundle["spk_der"], bundle["spk"] = spk_der, import_public_p256(spk_der)
+    return bundle
 
-    payload_data = json.dumps({"text": message, "timestamp": timestamp_str})
-    iv, ciphertext = self.cipher.encrypt(
-        payload_data.encode("utf-8"), cipher_key
-    )
-    # R4: próximo contador deste sentido (persistido ANTES do envio)
-    slot = f"{recipient_id}|{fp(mac_key)}"
+  def pinned_keys(self, peer: str) -> tuple[bytes, bytes]:
+    """IK e SK FIXADAS do contato; na primeira vez, busca e fixa (TOFU)."""
+    c = self.contacts.get(peer)
+    if c is None or "ik_der" not in c:
+      self.fetch_bundle(peer)
+      c = self.contacts[peer]
+    if c.get("alterado"):
+      raise KeyChangedError(f"'{peer}' está bloqueado por troca de chave; use /confiar {peer}.")
+    return base64.b64decode(c["ik_der"]), base64.b64decode(c["sk_der"])
+
+  def _forget_sessions(self, peer: str) -> None:
+    self.send_sessions.pop(peer, None)
+    for key in [k for k in self.recv_sessions if k[0] == peer]:
+      del self.recv_sessions[key]
+
+  def trust_contact(self, peer: str) -> None:
+    self._forget_sessions(peer)
+    self.fetch_bundle(peer, trust_new=True)
+
+  def safety_number(self, peer: str) -> str:
+    ik_der, sk_der = self.pinned_keys(peer)
+    return P.safety_number(self.user_id, der(self.private_key), der(self.sign_key),
+                           peer, ik_der, sk_der)
+
+  def confirm_contact(self, peer: str) -> None:
+    if peer not in self.contacts:
+      raise ValueError(f"'{peer}' ainda não foi fixado; use /verificar {peer} antes.")
+    self.contacts[peer]["verificado"] = True
+    self._save_contacts()
+    klog(self.user_id, f"✅ [CONTATO VERIFICADO] '{peer}' (R3)", [
+        "Número de segurança conferido pelos dois lados fora do sistema",
+    ])
+
+  # ---------------- R7: sessões ----------------
+
+  def ensure_send_session(self, peer: str, refresh: bool = False) -> dict:
+    session = self.send_sessions.get(peer)
+    if session and not refresh:
+      return session
+
+    bundle = self.fetch_bundle(peer)
+    if bundle["spk"] is None:
+      raise ValueError(f"'{peer}' ainda não publicou pré-chave (precisa fazer login).")
+    if session and session["spk_id"] == bundle["spk_id"]:
+      return session
+
+    ek = ECC.generate(curve="p256")   # efêmera: nunca sai da memória
+    ek_der = der(ek)
+    dh1 = ecdh(self.private_key, bundle["spk"])
+    dh2 = ecdh(ek, bundle["ik"])
+    dh3 = ecdh(ek, bundle["spk"])
+    k_cifra, k_mac = P.derive_session_keys(
+        dh1, dh2, dh3, self.user_id, peer, bundle["spk_id"], ek_der)
+    session = {"ek_der": ek_der, "spk_id": bundle["spk_id"],
+               "k_cifra": k_cifra, "k_mac": k_mac}
+    self.send_sessions[peer] = session
+    klog(self.user_id, f"[3. CHAVE COMPARTILHADA] sessão {self.user_id} -> {peer} (X3DH, R7)", [
+        f"Pré-chave de '{peer}': id {bundle['spk_id']} (fp {fp(bundle['spk_der'])}), assinatura ✅",
+        f"Chave EFÊMERA nova  : fp {fp(ek_der)} (só em memória)",
+        "DH1 = ECDH(IK próprio, SPK dele) | DH2 = ECDH(EK, IK dele) | DH3 = ECDH(EK, SPK dele)",
+        f"Segredo DH1‖DH2‖DH3 (fp) : {fp(dh1 + dh2 + dh3)}",
+        f"HKDF (salt + info {self.user_id}->{peer}) -> K_cifra {fp(k_cifra)} / K_mac {fp(k_mac)}",
+        "O segredo é NOVO a cada execução (nova efêmera) -> sigilo futuro",
+        f"Evidência: '{peer}' deve exibir os MESMOS fingerprints ao decifrar",
+    ])
+    return session
+
+  def recv_session(self, sender: str, ek_der: bytes, spk_id: int) -> tuple[bytes, bytes]:
+    cache_key = (sender, fp(ek_der), spk_id)
+    if cache_key in self.recv_sessions:
+      return self.recv_sessions[cache_key]
+
+    spk = self.prekeys.get(spk_id)
+    if spk is None:
+      klog(self.user_id, f"⛔ [PRÉ-CHAVE {spk_id} INDISPONÍVEL] mensagem de '{sender}'", [
+          f"Pré-chaves guardadas: {', '.join(map(str, sorted(self.prekeys))) or 'nenhuma'}",
+          "Descartada ou desconhecida: a mensagem não pode ser decifrada (sigilo futuro)",
+      ])
+      raise ValueError(f"pré-chave {spk_id} indisponível.")
+
+    ik_der, _ = self.pinned_keys(sender)
+    ek = import_public_p256(ek_der)
+    dh1 = ecdh(spk, import_public_p256(ik_der))
+    dh2 = ecdh(self.private_key, ek)
+    dh3 = ecdh(spk, ek)
+    keys = P.derive_session_keys(dh1, dh2, dh3, sender, self.user_id, spk_id, ek_der)
+    self.recv_sessions[cache_key] = keys
+    klog(self.user_id, f"[3. CHAVE COMPARTILHADA] sessão {sender} -> {self.user_id} (X3DH, R7)", [
+        f"Efêmera de '{sender}': fp {fp(ek_der)} | minha pré-chave: id {spk_id}",
+        f"Segredo DH1‖DH2‖DH3 (fp) : {fp(dh1 + dh2 + dh3)}",
+        f"HKDF -> K_cifra {fp(keys[0])} / K_mac {fp(keys[1])}",
+        f"Evidência: mesmos fingerprints exibidos por '{sender}' ao cifrar",
+    ])
+    return keys
+
+  # ---------------- mensagens ----------------
+
+  def encrypt_for(self, recipient_id: str, message: str,
+                  group: dict | None = None, msg_id: str | None = None) -> str:
+    session = self.ensure_send_session(recipient_id)
+    k_cifra, k_mac = session["k_cifra"], session["k_mac"]
+    msg_id = msg_id or uuid.uuid4().hex
+    timestamp = datetime.now().strftime("%H:%M:%S")
+    group_name = group["id"] if group else ""
+    members = group["members"] if group else []
+
+    # R6: assinatura do conteúdo, DENTRO da cifra
+    signature = P.ecdsa_sign(self.sign_key, P.content_signature_message(
+        self.user_id, recipient_id, msg_id, timestamp, message, group_name, members))
+    inner = {"text": message, "timestamp": timestamp, "msg_id": msg_id,
+             "group": group, "sig": b64(signature)}
+    iv, ciphertext = self.cipher.encrypt(json.dumps(inner).encode("utf-8"), k_cifra)
+
+    slot = f"{recipient_id}|{fp(k_mac)}"
     ctr = self.counters["send"].get(slot, 0) + 1
     self.counters["send"][slot] = ctr
     self._save_counters()
 
-    tag = self.authenticator.sign(
-        mac_input(self.user_id, recipient_id, ctr, iv, ciphertext), mac_key
-    )
+    tag = self.authenticator.sign(P.mac_input(
+        self.user_id, recipient_id, ctr, session["ek_der"], session["spk_id"],
+        iv, ciphertext), k_mac)
     klog(self.user_id, f"[4. CIFRANDO] para '{recipient_id}'", [
-        f"Usando K_cifra {fp(cipher_key)} / K_mac {fp(mac_key)} (sessão {self.user_id}<->{recipient_id})",
-        f"IV aleatório: {iv.hex()} | {len(ciphertext)} bytes cifrados | tag HMAC {tag.hex()[:16]}...",
-        f"HMAC cobre: direção {self.user_id}->{recipient_id} + contador {ctr} + IV + cifra (R4)",
+        f"K_cifra {fp(k_cifra)} / K_mac {fp(k_mac)} | contador {ctr}",
+        f"IV {iv.hex()} | {len(ciphertext)} bytes cifrados | tag {tag.hex()[:16]}...",
+        f"Assinatura ECDSA do conteúdo (R6): {len(signature)} bytes, vai DENTRO da cifra",
+        *( [f"Grupo {group_name} (R5): membros dentro da cifra"] if group else []),
     ])
-
     packet = {
-        "v": PACKET_VERSION,
-        "ctr": ctr,
-        "iv": base64.b64encode(iv).decode("ascii"),
-        "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
-        "tag": base64.b64encode(tag).decode("ascii"),
+        "v": P.PROTOCOL_VERSION, "ctr": ctr, "ek": b64(session["ek_der"]),
+        "spk_id": session["spk_id"], "iv": b64(iv),
+        "ciphertext": b64(ciphertext), "tag": b64(tag),
     }
-    return base64.b64encode(json.dumps(packet).encode("utf-8")).decode("ascii")
+    return b64(json.dumps(packet).encode("utf-8"))
 
-  def decrypt_from(self, sender_id: str, payload_b64: str) -> tuple[str, str]:
-    if sender_id not in self.sessions:
-      if not self.init_session_for(sender_id):
-        raise ValueError(
-            f"Chave pública do remetente '{sender_id}' indisponível."
-        )
+  def _reject(self, title: str, lines: list[str], error: str):
+    klog(self.user_id, f"⛔ {title}", lines)
+    raise ValueError(error)
 
-    cipher_key, mac_key = self.sessions[sender_id]
-    raw_json = base64.b64decode(payload_b64).decode("utf-8")
-    packet = json.loads(raw_json)
+  def decrypt_from(self, sender_id: str, payload_b64: str) -> tuple[str, str, dict | None]:
+    packet = json.loads(base64.b64decode(payload_b64).decode("utf-8"))
+    ctr, spk_id = packet.get("ctr"), packet.get("spk_id")
+    if (packet.get("v") != P.PROTOCOL_VERSION or not isinstance(ctr, int) or ctr < 1
+        or not isinstance(spk_id, int)):
+      self._reject(f"[PACOTE RECUSADO] de '{sender_id}'", [
+          f"Formato antigo ou incompleto (esperado v={P.PROTOCOL_VERSION} com ctr, ek, spk_id)",
+      ], "pacote em formato antigo ou incompleto.")
 
-    ctr = packet.get("ctr")
-    if packet.get("v") != PACKET_VERSION or not isinstance(ctr, int) or ctr < 1:
-      klog(self.user_id, f"⛔ [PACOTE RECUSADO] de '{sender_id}'", [
-          f"Formato sem versão/contador válido (esperado v={PACKET_VERSION})",
-      ])
-      raise ValueError("pacote em formato antigo ou sem contador (R4).")
-
+    ek_der = base64.b64decode(packet["ek"])
     iv = base64.b64decode(packet["iv"])
     ciphertext = base64.b64decode(packet["ciphertext"])
     tag = base64.b64decode(packet["tag"])
+    k_cifra, k_mac = self.recv_session(sender_id, ek_der, spk_id)
 
-    # Direção: quem envia é o sender_id informado; quem recebe sou EU
-    data_mac = mac_input(sender_id, self.user_id, ctr, iv, ciphertext)
-    if not self.authenticator.verify(data_mac, mac_key, tag):
-      klog(self.user_id, f"⛔ [AUTENTICAÇÃO FALHOU] pacote atribuído a '{sender_id}'", [
+    # R4: direção e contador no HMAC
+    if not self.authenticator.verify(P.mac_input(
+        sender_id, self.user_id, ctr, ek_der, spk_id, iv, ciphertext), k_mac, tag):
+      try:   # o remetente pode ter trocado de chave enquanto eu estava offline
+        self.fetch_bundle(sender_id)
+      except Exception:
+        pass
+      self._reject(f"[AUTENTICAÇÃO FALHOU] pacote atribuído a '{sender_id}'", [
           f"HMAC não confere com a direção {sender_id}->{self.user_id} (contador {ctr})",
-          "Causa provável: mensagem adulterada, chave errada ou REFLEXÃO",
-          "(pacote que eu mesmo enviei, devolvido como se fosse do outro lado)",
-      ])
-      raise ValueError("falha de autenticação HMAC (adulterada ou refletida).")
+          "Causa provável: adulteração, chave errada ou REFLEXÃO",
+      ], "falha de autenticação HMAC (adulterada ou refletida).")
 
-    # Anti-replay: só DEPOIS do HMAC (um atacante não consegue avançar o contador)
-    slot = f"{sender_id}|{fp(mac_key)}"
+    slot = f"{sender_id}|{fp(k_mac)}"
     last = self.counters["recv"].get(slot, 0)
     if ctr <= last:
-      klog(self.user_id, f"⛔ [REPLAY REJEITADO] pacote de '{sender_id}'", [
-          f"Contador {ctr} <= {last} (último aceito deste remetente)",
+      self._reject(f"[REPLAY REJEITADO] pacote de '{sender_id}'", [
+          f"Contador {ctr} <= {last} (último aceito nesta sessão)",
           "HMAC era válido: é uma cópia de mensagem já recebida",
-      ])
-      raise ValueError(f"replay detectado (contador {ctr} já aceito).")
+      ], f"replay detectado (contador {ctr} já aceito).")
 
-    decrypted_bytes = self.cipher.decrypt(iv, ciphertext, cipher_key)
+    inner = json.loads(self.cipher.decrypt(iv, ciphertext, k_cifra).decode("utf-8"))
+    text, timestamp, msg_id = inner["text"], inner["timestamp"], inner["msg_id"]
+    group = inner.get("group")
+
+    # R5: membros autenticados (vieram dentro da cifra)
+    if group is not None:
+      members = group.get("members") or []
+      if (self.user_id not in members or sender_id not in members
+          or group.get("id") != P.group_id(members)):
+        self._reject(f"[GRUPO INVÁLIDO] mensagem de '{sender_id}'", [
+            f"Grupo {group.get('id')} com membros {members}",
+            "Remetente ou destinatário fora da lista, ou id não corresponde aos membros",
+        ], "grupo inconsistente.")
+
+    # R6: assinatura do conteúdo com a chave de assinatura FIXADA do remetente
+    _, sk_der = self.pinned_keys(sender_id)
+    signature = base64.b64decode(inner.get("sig", ""))
+    signed = P.content_signature_message(
+        sender_id, self.user_id, msg_id, timestamp, text,
+        group["id"] if group else "", group["members"] if group else [])
+    if not P.ecdsa_verify(sk_der, signed, signature):
+      self._reject(f"[ASSINATURA INVÁLIDA] mensagem de '{sender_id}'", [
+          f"A assinatura do conteúdo não confere com a chave ECDSA de '{sender_id}' "
+          f"(fp {fp(sk_der)})",
+          "Mensagem descartada: autoria não comprovada (R6)",
+      ], "assinatura do conteúdo inválida.")
+
     self.counters["recv"][slot] = ctr
     self._save_counters()
+    with open(self.evidence_file, "at", encoding="utf-8") as f:
+      f.write(json.dumps({
+          "recebida_em": datetime.now().isoformat(timespec="seconds"),
+          "remetente": sender_id, "destinatario": self.user_id, "msg_id": msg_id,
+          "timestamp": timestamp, "texto": text,
+          "grupo": group["id"] if group else "",
+          "membros": group["members"] if group else [],
+          "assinatura": b64(signature), "chave_assinatura_remetente": b64(sk_der),
+      }, ensure_ascii=False) + "\n")
+
     klog(self.user_id, f"[5. DECIFRADO] mensagem de '{sender_id}'", [
-        f"HMAC válido com K_mac {fp(mac_key)} -> integridade e autenticidade OK",
-        f"Direção {sender_id}->{self.user_id} confirmada | contador {ctr} > {last} (último aceito)",
-        f"Decifrado com K_cifra {fp(cipher_key)} (sessão {sender_id}<->{self.user_id})",
+        f"HMAC válido (K_mac {fp(k_mac)}) | direção {sender_id}->{self.user_id} | "
+        f"contador {ctr} > {last}",
+        f"Assinatura ECDSA de '{sender_id}' válida (fp {fp(sk_der)}) -> autoria comprovada (R6)",
+        *( [f"Grupo {group['id']} autenticado: {', '.join(group['members'])} (R5)"]
+           if group else []),
+        f"Evidência gravada em {self.evidence_file}",
     ])
-    data = json.loads(decrypted_bytes.decode("utf-8"))
-    return data["text"], data.get(
-        "timestamp", datetime.now().strftime("%H:%M:%S")
-    )
+    return text, timestamp, group
 
 
 async def receive_loop(ws, client: ChatClient):
@@ -349,39 +620,34 @@ async def receive_loop(ws, client: ChatClient):
     event_type = data.get("type")
     now_time = datetime.now().strftime("%H:%M:%S")
 
-    if event_type == "USER_CONNECTED":
+    if event_type in ("USER_CONNECTED", "USER_DISCONNECTED"):
       peer = data.get("user_id")
       if peer in client.active_recipients:
-        print(
-            f"\r[{now_time}] 🟢 [SISTEMA] {peer} conectou-se.\n> ",
-            end="",
-            flush=True,
-        )
+        estado = "🟢 conectou-se" if event_type == "USER_CONNECTED" else "🔴 desconectou-se"
+        print(f"\r[{now_time}] [SISTEMA] {peer} {estado}.\n> ", end="", flush=True)
       continue
 
-    if event_type == "USER_DISCONNECTED":
+    if event_type == "KEY_ROTATED":
       peer = data.get("user_id")
-      if peer in client.active_recipients:
-        print(
-            f"\r[{now_time}] 🔴 [SISTEMA] {peer} desconectou-se.\n> ",
-            end="",
-            flush=True,
-        )
+      if peer in client.contacts and peer != client.user_id:
+        try:
+          client.fetch_bundle(peer)
+        except KeyChangedError:
+          pass
+        except Exception as e:
+          print(f"\r⚠️ Não foi possível conferir as chaves de {peer}: {e}\n> ", end="", flush=True)
       continue
 
     sender = data.get("sender_id")
     encrypted_content = data.get("encrypted_content")
-
     if sender and encrypted_content:
       try:
-        text, msg_time = client.decrypt_from(sender, encrypted_content)
-        print(f"\r[{msg_time}] {sender} diz: {text}\n> ", end="", flush=True)
+        text, msg_time, group = client.decrypt_from(sender, encrypted_content)
+        prefix = f"[{group['id']}] " if group else ""
+        print(f"\r[{msg_time}] {prefix}{sender} diz: {text}\n> ", end="", flush=True)
       except Exception as e:
-        print(
-            f"\r[{now_time}] ⚠️ Erro ao decifrar mensagem de {sender}: {e}\n> ",
-            end="",
-            flush=True,
-        )
+        print(f"\r[{now_time}] ⚠️ Mensagem de {sender} descartada: {e}\n> ",
+              end="", flush=True)
 
 
 async def send_loop(ws, client: ChatClient):
@@ -391,111 +657,136 @@ async def send_loop(ws, client: ChatClient):
     cmd = input_text.strip()
     if not cmd:
       continue
+    args = cmd.split()
 
-    # Comandos de Menu
-    if cmd.startswith("/keys") or cmd.startswith("/lista"):
-      users = client.fetch_server_keys_list()
-      print("\n📋 [CHAVES PÚBLICAS DISPONÍVEIS NO SERVIDOR]:")
-      if users:
-        for u in users:
-          status = "🔑 Sessão ativa" if u in client.sessions else "🌐 Disponível"
-          print(f" ├─ {u} ({status})")
-      else:
-        print(" └─ Nenhum outro usuário cadastrado no momento.")
-      print("> ", end="", flush=True)
-
-    elif cmd.startswith("/chat "):
-      targets = [t.strip() for t in cmd.split(" ")[1:] if t.strip()]
-      if not targets:
-        print("⚠️ Informe ao menos um destinatário. Ex: /chat bob carol")
-      else:
-        client.active_recipients = set(targets)
-        for t in targets:
-          client.init_session_for(t)
-        print(
-            f"💬 Conversa direcionada para: {', '.join(client.active_recipients)}"
-        )
-      print("> ", end="", flush=True)
-
-    elif cmd == "/status":
-      print(
-          f"\n🎯 Destinatários ativos:"
-          f" {', '.join(client.active_recipients) if client.active_recipients else 'Nenhum'}"
-      )
-      print(f"🔑 Sessões derivadas: {', '.join(client.sessions.keys())}\n> ")
-
-    elif cmd == "/ajuda":
-      print_help()
-
-    elif cmd in ("/sair", "/exit", "/quit"):
-      print("👋 Encerrando sessão...")
-      sys.exit(0)
-
-    else:
-      # Envio de Mensagem (Para um ou múltiplos destinatários)
-      if not client.active_recipients:
-        print(
-            "⚠️ Nenhum destinatário selecionado. Use '/keys' para ver a lista"
-            " e '/chat <usuario>' para iniciar."
-        )
+    try:
+      if args[0] in ("/keys", "/lista"):
+        users = client.fetch_server_keys_list()
+        print("\n📋 [USUÁRIOS COM CHAVES NO SERVIDOR]:")
+        for u in users or []:
+          c = client.contacts.get(u)
+          estado = ("✅ verificado" if c and c["verificado"]
+                    else "📌 fixado, não verificado" if c else "🌐 ainda não contatado")
+          print(f" ├─ {u} ({estado})")
+        if not users:
+          print(" └─ Nenhum outro usuário cadastrado no momento.")
         print("> ", end="", flush=True)
-        continue
 
-      now_time = datetime.now().strftime("%H:%M:%S")
-      print(
-          f"\033[A\r[{now_time}] {client.user_id} diz: {cmd}\n> ",
-          end="",
-          flush=True,
-      )
+      elif args[0] == "/chat":
+        targets = [t for t in args[1:] if t != client.user_id]
+        if not targets:
+          print("⚠️ Informe ao menos um destinatário. Ex: /chat bob carol")
+        else:
+          client.active_recipients = set(targets)
+          for t in targets:
+            client.ensure_send_session(t, refresh=True)
+          tipo = "grupo" if len(targets) > 1 else "conversa privada"
+          print(f"💬 {tipo.capitalize()} com: {', '.join(sorted(targets))}")
+        print("> ", end="", flush=True)
 
-      # Pairwise Fan-Out: Cifra e envia uma cópia individual para cada destinatário
-      recipients = sorted(client.active_recipients)
-      group_id = None
-      if len(recipients) > 1:
-        group_id = "grp-" + fp("|".join(sorted(recipients + [client.user_id])).encode())[:9]
-        klog(client.user_id, f"[GRUPO {group_id}] Fan-out par-a-par para {len(recipients)} membros", [
-            f"Membros: {', '.join(sorted(recipients + [client.user_id]))}",
-            "NÃO existe chave de grupo: cada cópia usa a chave do par (remetente<->membro)",
-            "Nenhum segredo novo é criado para o grupo; reutiliza as sessões já derivadas",
-        ])
-      for recipient in recipients:
-        try:
-          encrypted_content = client.encrypt_for(recipient, cmd)
-          payload = {
-              "recipient_id": recipient,
-              "encrypted_content": encrypted_content,
-          }
-          if group_id:
-            payload["group_id"] = group_id
-            payload["group_members"] = sorted(recipients + [client.user_id])
-          await ws.send(json.dumps(payload))
-        except Exception as e:
-          print(
-              f"\n❌ Erro ao enviar para {recipient}: {e}\n> ",
-              end="",
-              flush=True,
-          )
+      elif args[0] == "/verificar" and len(args) == 2:
+        number = client.safety_number(args[1])
+        print(f"\n🔢 [NÚMERO DE SEGURANÇA] {client.user_id} <-> {args[1]} (R3)")
+        print(f"   {number[:35]}\n   {number[36:]}")
+        print(f"   Compare com '{args[1]}' pessoalmente ou por outro canal.")
+        print(f"   Se for igual nos dois lados: /confirmar {args[1]}\n> ", end="", flush=True)
+
+      elif args[0] == "/confirmar" and len(args) == 2:
+        client.confirm_contact(args[1])
+
+      elif args[0] == "/confiar" and len(args) == 2:
+        client.trust_contact(args[1])
+
+      elif args[0] == "/rotacionar":
+        client.rotate_keys()
+
+      elif args[0] == "/prekey":
+        client.publish_prekey()
+
+      elif args[0] == "/status":
+        print(f"\n🎯 Destinatários ativos: {', '.join(sorted(client.active_recipients)) or 'Nenhum'}")
+        print(f"🗝️  Pré-chaves guardadas: {', '.join(map(str, sorted(client.prekeys))) or 'nenhuma'}")
+        print("📌 Contatos fixados:")
+        for peer, c in sorted(client.contacts.items()):
+          print(f"   ├─ {peer}: {'✅ verificado' if c['verificado'] else 'não verificado'}"
+                f" (ECDH {c['ik'][:16]}…)")
+        print("> ", end="", flush=True)
+
+      elif args[0] == "/ajuda":
+        print_help()
+
+      elif args[0] in ("/sair", "/exit", "/quit"):
+        print("👋 Encerrando sessão...")
+        sys.exit(0)
+
+      elif cmd.startswith("/"):
+        print("⚠️ Comando desconhecido. Use /ajuda.\n> ", end="", flush=True)
+
+      else:
+        await send_text(ws, client, cmd)
+
+    except Exception as e:
+      print(f"\n❌ {e}\n> ", end="", flush=True)
+
+
+async def send_text(ws, client: ChatClient, text: str) -> None:
+  if not client.active_recipients:
+    print("⚠️ Nenhum destinatário selecionado. Use '/keys' e '/chat <usuario>'.\n> ",
+          end="", flush=True)
+    return
+
+  now_time = datetime.now().strftime("%H:%M:%S")
+  print(f"\033[A\r[{now_time}] {client.user_id} diz: {text}\n> ", end="", flush=True)
+
+  recipients = sorted(client.active_recipients)
+  group = None
+  if len(recipients) > 1:
+    members = sorted(set(recipients + [client.user_id]))
+    group = {"id": P.group_id(members), "members": members}
+    klog(client.user_id, f"[GRUPO {group['id']}] fan-out para {len(recipients)} membros (R5)", [
+        f"Membros: {', '.join(members)} (vão DENTRO da cifra de cada cópia)",
+        "Não existe chave de grupo: cada cópia usa a sessão remetente->membro",
+    ])
+  msg_id = uuid.uuid4().hex   # o mesmo em todas as cópias da mensagem
+
+  for recipient in recipients:
+    try:
+      payload = {"recipient_id": recipient,
+                 "encrypted_content": client.encrypt_for(recipient, text, group, msg_id)}
+      if group:
+        payload["group_id"] = group["id"]   # só dica de roteamento para o log
+      await ws.send(json.dumps(payload))
+    except Exception as e:
+      print(f"\n❌ Erro ao enviar para {recipient}: {e}\n> ", end="", flush=True)
 
 
 def print_help():
-  print("\n" + "=" * 50)
+  print("\n" + "=" * 60)
   print("📌 COMANDOS DISPONÍVEIS:")
-  print(" /keys                  - Lista usuários e chaves do servidor")
-  print(" /chat <user1> <user2>  - Inicia chat com um ou mais destinatários")
-  print(" /status                - Exibe destinatários e sessões ativas")
-  print(" /ajuda                 - Exibe esta mensagem de ajuda")
+  print(" /keys                  - Lista usuários e o estado das chaves")
+  print(" /chat <u1> [u2 ...]    - Conversa privada ou em grupo")
+  print(" /verificar <usuario>   - Mostra o número de segurança (R3)")
+  print(" /confirmar <usuario>   - Marca o contato como verificado")
+  print(" /confiar <usuario>     - Aceita a NOVA chave de um contato")
+  print(" /rotacionar            - Troca as próprias chaves (R2)")
+  print(" /prekey                - Publica uma nova pré-chave (R7)")
+  print(" /status                - Destinatários, pré-chaves e contatos")
+  print(" /ajuda                 - Exibe esta mensagem")
   print(" /sair                  - Encerra o chat")
-  print("=" * 50 + "\n")
+  print("=" * 60 + "\n")
 
 
 async def main():
   if len(sys.argv) < 2:
     print("Uso: python cli_chat.py <seu_usuario>")
-    print("Exemplo: python cli_chat.py alice")
     return
 
   user_id = sys.argv[1]
-  client = ChatClient(user_id)
+  try:
+    client = ChatClient(user_id, get_passphrase())
+  except PermissionError as e:
+    print(f"❌ {e}")
+    return
 
   print(f"🔄 Cadastrando/sincronizando chaves públicas de '{user_id}'...")
   client.deposit_public_key()
@@ -506,11 +797,11 @@ async def main():
   except PermissionError as e:
     print(f"❌ [ACESSO NEGADO] {e}")
     return
+  client.publish_prekey()
   print("✅ Autenticado.")
 
   try:
     async with websockets.connect(WS_URL) as ws:
-      # 1ª mensagem obrigatória: o token (o servidor fecha com 4401 sem ela)
       await ws.send(json.dumps({"type": "AUTH", "token": client.token}))
       await asyncio.gather(receive_loop(ws, client), send_loop(ws, client))
   except websockets.exceptions.ConnectionClosedError as e:

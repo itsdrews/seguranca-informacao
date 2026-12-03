@@ -1,60 +1,53 @@
+/**
+ * messageCrypto.ts - Cifragem e decifragem de mensagens (protocolo v2).
+ *
+ *  R7 - chave de sessão por acordo X3DH: identidade + pré-chave assinada do
+ *       destinatário + chave EFÊMERA do remetente (só em memória);
+ *  R4 - HMAC sobre direção, contador, efêmera, pré-chave, IV e cifra;
+ *       contador repetido é rejeitado;
+ *  R5 - grupo e membros DENTRO da parte cifrada;
+ *  R6 - assinatura ECDSA do conteúdo, também dentro da cifra;
+ *  R3 - chaves dos contatos conferidas com as fixadas (contacts.ts).
+ *
+ * Mesmo formato do cli_chat.py: CLI e navegador conversam entre si.
+ */
 
-import { getSavedIdentity } from "./identity";
-import { importPublicKey, deriveSharedSecret } from "./ecdh";
-import { deriveKeys } from "./kdf";
+import { fromB64, getPrekeys, getSavedIdentity, toB64 } from "./identity";
+import { generateKeyPair, exportPublicKey, importPublicKey } from "./ecdh";
 import { encryptBlowfish, decryptBlowfish } from "./blowfish";
 import { signMessage, verifyMessage } from "./hmac";
-import { getPublicKey } from "../services/api";
 import { fingerprint, keyLog } from "./keyLog";
+import { fetchBundle, pinnedKeys } from "./contacts";
+import {
+  PROTOCOL_VERSION,
+  contentSignatureMessage,
+  deriveSessionKeys,
+  ecdh,
+  ecdsaSign,
+  ecdsaVerify,
+  groupId,
+  macInput,
+} from "./protocol";
 
-// ---------------- R4: direção + contador no HMAC ----------------
+export type GroupInfo = { id: string; members: string[] };
 
-// Iguais a PACKET_VERSION / MAC_LABEL do cli_chat.py
-const PACKET_VERSION = 1;
-const MAC_LABEL = "chat-e2e-mac-v1";
+type SessionKeys = { cipherKey: Uint8Array; macKey: Uint8Array };
+type SendSession = SessionKeys & { ekDer: Uint8Array; spkId: number };
 
-// Campo com prefixo de 2 bytes de tamanho (evita ambiguidade entre campos)
-function field(bytes: Uint8Array): Uint8Array {
-  const out = new Uint8Array(2 + bytes.length);
-  new DataView(out.buffer).setUint16(0, bytes.length);
-  out.set(bytes, 2);
-  return out;
-}
+// Sessões em memória: somem ao recarregar a página (a efêmera também)
+const sendSessions = new Map<string, SendSession>();
+const recvSessions = new Map<string, SessionKeys>();
 
-// Dados autenticados: rótulo | remetente | destinatário | contador | IV | cifra.
-// Um pacote refletido (direção trocada) ou repetido (contador antigo) não passa.
-function macInput(
-  sender: string,
-  recipient: string,
-  ctr: number,
-  iv: Uint8Array,
-  ciphertext: Uint8Array
-): Uint8Array {
-  const enc = new TextEncoder();
-  const ctrBytes = new Uint8Array(8);
-  new DataView(ctrBytes.buffer).setBigUint64(0, BigInt(ctr));
-
-  const parts = [
-    field(enc.encode(MAC_LABEL)),
-    field(enc.encode(sender)),
-    field(enc.encode(recipient)),
-    ctrBytes,
-    iv,
-    ciphertext,
-  ];
-  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-  let offset = 0;
-  for (const p of parts) {
-    out.set(p, offset);
-    offset += p.length;
+export function forgetSessions(currentUser: string, peer: string): void {
+  sendSessions.delete(`${currentUser}|${peer}`);
+  for (const key of [...recvSessions.keys()]) {
+    if (key.startsWith(`${currentUser}|${peer}|`)) recvSessions.delete(key);
   }
-  return out;
 }
 
-// Contadores por sentido, persistidos no navegador:
-// send["dest|fp(K_mac)"] = último ENVIADO; recv["rem|fp(K_mac)"] = último ACEITO.
-// Indexar pela chave de sessão faz os contadores recomeçarem sozinhos quando
-// uma das identidades muda (pacotes antigos já falham no HMAC).
+// ---------------- R4: contadores ----------------
+
+// send["dest|fp(K_mac)"] = último ENVIADO; recv["rem|fp(K_mac)"] = último ACEITO
 type Counters = { send: Record<string, number>; recv: Record<string, number> };
 
 function countersKey(user: string): string {
@@ -82,8 +75,7 @@ function saveCounters(user: string, counters: Counters): void {
   }
 }
 
-// Fila única: cifragens e decifragens rodam em ordem de chegada, para que
-// os contadores sigam a ordem real de envio e recebimento.
+// Fila única: cifragens e decifragens em ordem de chegada (contadores em ordem)
 let queue: Promise<unknown> = Promise.resolve();
 
 function serialized<T>(task: () => Promise<T>): Promise<T> {
@@ -92,114 +84,133 @@ function serialized<T>(task: () => Promise<T>): Promise<T> {
   return run;
 }
 
-// Converte bytes para Base64
-function toBase64(bytes: Uint8Array): string {
-  let binary = "";
-
-  for (const byte of bytes) {
-    binary += String.fromCharCode(byte);
-  }
-
-  return btoa(binary);
+function hexOf(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// Converte Base64 para bytes
-function fromBase64(value: string): Uint8Array<ArrayBuffer> {
-  const binary = atob(value);
-  const bytes = new Uint8Array(binary.length);
+// ---------------- R7: sessões ----------------
 
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
+/** Sessão remetente -> destinatário. refresh = consulta o servidor de novo. */
+async function ensureSendSession(currentUser: string, peer: string, refresh = false): Promise<SendSession> {
+  const key = `${currentUser}|${peer}`;
+  const cached = sendSessions.get(key);
+  if (cached && !refresh) return cached;
 
-  return bytes;
-}
-
-// Obtém as chaves compartilhadas com outro usuário
-async function getSessionKeys(
-  currentUser: string,
-  peerUser: string
-) {
   const identity = await getSavedIdentity(currentUser);
+  if (!identity) throw new Error("Identidade local não encontrada.");
 
-  if (!identity) {
-    throw new Error("Identidade local não encontrada.");
+  const bundle = await fetchBundle(currentUser, peer);
+  if (!bundle.spkDer || !bundle.spkId) {
+    throw new Error(`'${peer}' ainda não publicou pré-chave (precisa fazer login).`);
   }
+  if (cached && cached.spkId === bundle.spkId) return cached;
 
-  const peerKeyBase64 = await getPublicKey(peerUser);
+  const ek = await generateKeyPair(); // efêmera: privada não exportável, só em memória
+  const ekDer = new Uint8Array(await exportPublicKey(ek.publicKey));
+  const peerIk = await importPublicKey(bundle.ikDer.slice().buffer);
+  const peerSpk = await importPublicKey(bundle.spkDer.slice().buffer);
 
-  if (!peerKeyBase64) {
-    throw new Error("Chave pública do destinatário indisponível.");
-  }
+  const dh1 = await ecdh(identity.ecdh.privateKey, peerSpk);
+  const dh2 = await ecdh(ek.privateKey, peerIk);
+  const dh3 = await ecdh(ek.privateKey, peerSpk);
+  const keys = await deriveSessionKeys(dh1, dh2, dh3, currentUser, peer, bundle.spkId, ekDer);
 
-  const peerKeyBytes = fromBase64(peerKeyBase64);
-  const peerPublicKey = await importPublicKey(peerKeyBytes.buffer);
+  const session = { ...keys, ekDer, spkId: bundle.spkId };
+  sendSessions.set(key, session);
 
-  const sharedSecret = await deriveSharedSecret(
-    identity.ecdh.privateKey,
-    peerPublicKey
-  );
+  const secret = new Uint8Array([...dh1, ...dh2, ...dh3]);
+  keyLog(currentUser, `[3. CHAVE COMPARTILHADA] sessão ${currentUser} -> ${peer} (X3DH, R7)`, [
+    `Pré-chave de '${peer}': id ${bundle.spkId} (fp ${await fingerprint(bundle.spkDer)}), assinatura ✅`,
+    `Chave EFÊMERA nova  : fp ${await fingerprint(ekDer)} (só em memória)`,
+    "DH1 = ECDH(IK próprio, SPK dele) | DH2 = ECDH(EK, IK dele) | DH3 = ECDH(EK, SPK dele)",
+    `Segredo DH1‖DH2‖DH3 (fp) : ${await fingerprint(secret)}`,
+    `HKDF (salt + info ${currentUser}->${peer}) -> K_cifra ${await fingerprint(keys.cipherKey)} / K_mac ${await fingerprint(keys.macKey)}`,
+    "O segredo é NOVO a cada carregamento da página (nova efêmera) -> sigilo futuro",
+  ]);
+  return session;
+}
 
-  const keys = await deriveKeys(sharedSecret);
-  const pair = [currentUser, peerUser].sort().join(" <-> ");
-  const cacheKey = `${currentUser}|${peerUser}`;
+/** Usada ao abrir uma conversa: pega a pré-chave mais recente do contato. */
+export function refreshSession(currentUser: string, peer: string): Promise<void> {
+  return serialized(async () => {
+    await ensureSendSession(currentUser, peer, true);
+  });
+}
 
-  // Loga a derivação apenas na primeira vez por par (evita poluir o console)
-  if (!loggedSessions.has(cacheKey)) {
-    loggedSessions.add(cacheKey);
-    keyLog(currentUser, `[3. CHAVE COMPARTILHADA] Sessão par-a-par ${pair}`, [
-      `Chave pública de '${peerUser}' obtida do servidor (fp ${await fingerprint(peerKeyBytes)})`,
-      `ECDH(priv ${currentUser}, pub ${peerUser}) -> segredo de ${sharedSecret.byteLength} bytes`,
-      `Segredo compartilhado (fp) : ${await fingerprint(sharedSecret)}`,
-      `HKDF-SHA256 -> K_cifra Blowfish (fp) : ${await fingerprint(keys.cipherKey)}`,
-      `HKDF-SHA256 -> K_mac   HMAC     (fp) : ${await fingerprint(keys.macKey)}`,
-      "O segredo é DETERMINÍSTICO: mesmo par de identidades => mesmo segredo",
-      `Evidência: '${peerUser}' deve exibir os MESMOS fingerprints do lado dele`,
+async function recvSession(
+  currentUser: string, sender: string, ekDer: Uint8Array, spkId: number
+): Promise<SessionKeys> {
+  const key = `${currentUser}|${sender}|${await fingerprint(ekDer)}|${spkId}`;
+  const cached = recvSessions.get(key);
+  if (cached) return cached;
+
+  const identity = await getSavedIdentity(currentUser);
+  if (!identity) throw new Error("Identidade local não encontrada.");
+
+  const prekeys = await getPrekeys(currentUser);
+  const spk = prekeys.find((p) => p.id === spkId);
+  if (!spk) {
+    keyLog(currentUser, `⛔ [PRÉ-CHAVE ${spkId} INDISPONÍVEL] mensagem de '${sender}'`, [
+      `Pré-chaves guardadas: ${prekeys.map((p) => p.id).join(", ") || "nenhuma"}`,
+      "Descartada ou desconhecida: a mensagem não pode ser decifrada (sigilo futuro)",
     ]);
+    throw new Error(`Pré-chave ${spkId} indisponível.`);
   }
 
+  const { ikDer } = await pinnedKeys(currentUser, sender);
+  const senderIk = await importPublicKey(ikDer.slice().buffer);
+  const ek = await importPublicKey(ekDer.slice().buffer);
+
+  const dh1 = await ecdh(spk.keyPair.privateKey, senderIk);
+  const dh2 = await ecdh(identity.ecdh.privateKey, ek);
+  const dh3 = await ecdh(spk.keyPair.privateKey, ek);
+  const keys = await deriveSessionKeys(dh1, dh2, dh3, sender, currentUser, spkId, ekDer);
+  recvSessions.set(key, keys);
+
+  keyLog(currentUser, `[3. CHAVE COMPARTILHADA] sessão ${sender} -> ${currentUser} (X3DH, R7)`, [
+    `Efêmera de '${sender}': fp ${await fingerprint(ekDer)} | minha pré-chave: id ${spkId}`,
+    `Segredo DH1‖DH2‖DH3 (fp) : ${await fingerprint(new Uint8Array([...dh1, ...dh2, ...dh3]))}`,
+    `HKDF -> K_cifra ${await fingerprint(keys.cipherKey)} / K_mac ${await fingerprint(keys.macKey)}`,
+    `Evidência: mesmos fingerprints exibidos por '${sender}' ao cifrar`,
+  ]);
   return keys;
 }
 
-const loggedSessions = new Set<string>();
+// ---------------- Envio ----------------
 
-// Criptografa uma mensagem antes do envio
 export function encryptMessage(
   currentUser: string,
   recipient: string,
-  text: string
+  text: string,
+  group: GroupInfo | null = null,
+  msgId: string = crypto.randomUUID().replace(/-/g, "")
 ): Promise<string> {
-  return serialized(() => encryptNow(currentUser, recipient, text));
+  return serialized(() => encryptNow(currentUser, recipient, text, group, msgId));
 }
 
 async function encryptNow(
-  currentUser: string,
-  recipient: string,
-  text: string
+  currentUser: string, recipient: string, text: string,
+  group: GroupInfo | null, msgId: string
 ): Promise<string> {
-  const { cipherKey, macKey } = await getSessionKeys(
-    currentUser,
-    recipient
-  );
+  const identity = await getSavedIdentity(currentUser);
+  if (!identity) throw new Error("Identidade local não encontrada.");
+
+  const session = await ensureSendSession(currentUser, recipient);
+  const { cipherKey, macKey } = session;
 
   const timestamp = new Date().toLocaleTimeString("pt-BR", {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
   });
 
-  const plaintext = JSON.stringify({
-    text,
-    timestamp,
-  });
-
-  const { iv, ciphertext } = encryptBlowfish(
-    plaintext,
-    cipherKey
+  // R6: assinatura do conteúdo, DENTRO da cifra
+  const signature = await ecdsaSign(
+    identity.sign.privateKey,
+    contentSignatureMessage(currentUser, recipient, msgId, timestamp, text, group?.id ?? "", group?.members ?? [])
   );
+  const inner = JSON.stringify({ text, timestamp, msg_id: msgId, group, sig: toB64(signature) });
+  const { iv, ciphertext } = encryptBlowfish(inner, cipherKey);
 
-  // Próximo contador deste sentido, persistido antes do envio
+  // R4: próximo contador deste sentido, persistido antes do envio
   const slot = `${recipient}|${await fingerprint(macKey)}`;
   const counters = loadCounters(currentUser);
   const ctr = (counters.send[slot] ?? 0) + 1;
@@ -207,116 +218,129 @@ async function encryptNow(
   saveCounters(currentUser, counters);
 
   const tag = await signMessage(
-    macInput(currentUser, recipient, ctr, iv, ciphertext),
+    macInput(currentUser, recipient, ctr, session.ekDer, session.spkId, iv, ciphertext),
     macKey
   );
 
   keyLog(currentUser, `[4. CIFRANDO] para '${recipient}'`, [
-    `Usando K_cifra ${await fingerprint(cipherKey)} / K_mac ${await fingerprint(macKey)} (sessão ${currentUser}<->${recipient})`,
-    `IV aleatório: ${Array.from(iv, (b) => b.toString(16).padStart(2, "0")).join("")} | ${ciphertext.length} bytes cifrados`,
-    `HMAC cobre: direção ${currentUser}->${recipient} + contador ${ctr} + IV + cifra (R4)`,
+    `K_cifra ${await fingerprint(cipherKey)} / K_mac ${await fingerprint(macKey)} | contador ${ctr}`,
+    `IV ${hexOf(iv)} | ${ciphertext.length} bytes cifrados`,
+    `Assinatura ECDSA do conteúdo (R6): ${signature.length} bytes, vai DENTRO da cifra`,
+    ...(group ? [`Grupo ${group.id} (R5): membros dentro da cifra`] : []),
   ]);
 
   const packet = {
-    v: PACKET_VERSION,
+    v: PROTOCOL_VERSION,
     ctr,
-    iv: toBase64(iv),
-    ciphertext: toBase64(ciphertext),
-    tag: toBase64(tag),
+    ek: toB64(session.ekDer),
+    spk_id: session.spkId,
+    iv: toB64(iv),
+    ciphertext: toB64(ciphertext),
+    tag: toB64(tag),
   };
-
-  // Formato esperado pelo cliente Python
-  return toBase64(
-    new TextEncoder().encode(JSON.stringify(packet))
-  );
+  return toB64(new TextEncoder().encode(JSON.stringify(packet)));
 }
 
-// Verifica e descriptografa uma mensagem recebida
+// ---------------- Recebimento ----------------
+
+export type DecryptedMessage = { text: string; timestamp: string; group: GroupInfo | null };
+
 export function decryptMessage(
   currentUser: string,
   sender: string,
   encryptedContent: string
-): Promise<{ text: string; timestamp: string }> {
+): Promise<DecryptedMessage> {
   return serialized(() => decryptNow(currentUser, sender, encryptedContent));
 }
 
+function reject(user: string, title: string, lines: string[], error: string): never {
+  keyLog(user, `⛔ ${title}`, lines);
+  throw new Error(error);
+}
+
 async function decryptNow(
-  currentUser: string,
-  sender: string,
-  encryptedContent: string
-): Promise<{ text: string; timestamp: string }> {
-  const { cipherKey, macKey } = await getSessionKeys(
-    currentUser,
-    sender
-  );
+  currentUser: string, sender: string, encryptedContent: string
+): Promise<DecryptedMessage> {
+  const packet = JSON.parse(new TextDecoder().decode(fromB64(encryptedContent)));
+  const { ctr, spk_id: spkId } = packet;
 
-  const packetBytes = fromBase64(encryptedContent);
-  const packet = JSON.parse(
-    new TextDecoder().decode(packetBytes)
-  );
-
-  const ctr = packet.ctr;
-
-  if (packet.v !== PACKET_VERSION || !Number.isSafeInteger(ctr) || ctr < 1) {
-    keyLog(currentUser, `⛔ [PACOTE RECUSADO] de '${sender}'`, [
-      `Formato sem versão/contador válido (esperado v=${PACKET_VERSION})`,
-    ]);
-    throw new Error("Pacote em formato antigo ou sem contador (R4).");
+  if (
+    packet.v !== PROTOCOL_VERSION || !Number.isSafeInteger(ctr) || ctr < 1 ||
+    !Number.isSafeInteger(spkId) || typeof packet.ek !== "string"
+  ) {
+    reject(currentUser, `[PACOTE RECUSADO] de '${sender}'`, [
+      `Formato antigo ou incompleto (esperado v=${PROTOCOL_VERSION} com ctr, ek, spk_id)`,
+    ], "Pacote em formato antigo ou incompleto.");
   }
 
-  const iv = fromBase64(packet.iv);
-  const ciphertext = fromBase64(packet.ciphertext);
-  const tag = fromBase64(packet.tag);
+  const ekDer = fromB64(packet.ek);
+  const iv = fromB64(packet.iv);
+  const ciphertext = fromB64(packet.ciphertext);
+  const tag = fromB64(packet.tag);
+  const { cipherKey, macKey } = await recvSession(currentUser, sender, ekDer, spkId);
+
+  // R4: direção e contador no HMAC
+  const valid = await verifyMessage(
+    macInput(sender, currentUser, ctr, ekDer, spkId, iv, ciphertext), tag, macKey
+  );
+  if (!valid) {
+    // o remetente pode ter trocado de chave enquanto eu estava offline
+    await fetchBundle(currentUser, sender).catch(() => undefined);
+    reject(currentUser, `[AUTENTICAÇÃO FALHOU] pacote atribuído a '${sender}'`, [
+      `HMAC não confere com a direção ${sender}->${currentUser} (contador ${ctr})`,
+      "Causa provável: adulteração, chave errada ou REFLEXÃO",
+    ], "HMAC inválido: mensagem adulterada ou refletida.");
+  }
 
   const slot = `${sender}|${await fingerprint(macKey)}`;
-
-  // Direção: quem envia é o sender informado; quem recebe sou eu
-  const valid = await verifyMessage(
-    macInput(sender, currentUser, ctr, iv, ciphertext),
-    tag,
-    macKey
-  );
-
-  if (!valid) {
-    keyLog(currentUser, `⛔ [AUTENTICAÇÃO FALHOU] pacote atribuído a '${sender}'`, [
-      `HMAC não confere com a direção ${sender}->${currentUser} (contador ${ctr})`,
-      "Causa provável: mensagem adulterada, chave errada ou REFLEXÃO",
-      "(pacote que eu mesmo enviei, devolvido como se fosse do outro lado)",
-    ]);
-    throw new Error("HMAC inválido: mensagem adulterada ou refletida.");
-  }
-
-  // Anti-replay: só depois do HMAC, para ninguém avançar o contador
-  const counters = loadCounters(currentUser);
-  const last = counters.recv[slot] ?? 0;
-
+  const last = loadCounters(currentUser).recv[slot] ?? 0;
   if (ctr <= last) {
-    keyLog(currentUser, `⛔ [REPLAY REJEITADO] pacote de '${sender}'`, [
-      `Contador ${ctr} <= ${last} (último aceito deste remetente)`,
+    reject(currentUser, `[REPLAY REJEITADO] pacote de '${sender}'`, [
+      `Contador ${ctr} <= ${last} (último aceito nesta sessão)`,
       "HMAC era válido: é uma cópia de mensagem já recebida",
-    ]);
-    throw new Error(`Replay detectado (contador ${ctr} já aceito).`);
+    ], `Replay detectado (contador ${ctr} já aceito).`);
   }
 
-  const plaintext = decryptBlowfish(
-    iv,
-    ciphertext,
-    cipherKey
-  );
+  const inner = JSON.parse(decryptBlowfish(iv, ciphertext, cipherKey));
+  const text: string = inner.text;
+  const timestamp: string = inner.timestamp;
+  const msgId: string = inner.msg_id;
+  const group: GroupInfo | null = inner.group ?? null;
 
+  // R5: membros autenticados (vieram dentro da cifra)
+  if (group) {
+    const members = group.members ?? [];
+    if (!members.includes(currentUser) || !members.includes(sender) || group.id !== (await groupId(members))) {
+      reject(currentUser, `[GRUPO INVÁLIDO] mensagem de '${sender}'`, [
+        `Grupo ${group.id} com membros ${members.join(", ")}`,
+        "Remetente ou destinatário fora da lista, ou id não corresponde aos membros",
+      ], "Grupo inconsistente.");
+    }
+  }
+
+  // R6: assinatura do conteúdo com a chave de assinatura FIXADA do remetente
+  const { skDer } = await pinnedKeys(currentUser, sender);
+  const signed = contentSignatureMessage(
+    sender, currentUser, msgId, timestamp, text, group?.id ?? "", group?.members ?? []
+  );
+  if (!(await ecdsaVerify(skDer, signed, fromB64(inner.sig ?? "")))) {
+    reject(currentUser, `[ASSINATURA INVÁLIDA] mensagem de '${sender}'`, [
+      `A assinatura do conteúdo não confere com a chave ECDSA de '${sender}' (fp ${await fingerprint(skDer)})`,
+      "Mensagem descartada: autoria não comprovada (R6)",
+    ], "Assinatura do conteúdo inválida.");
+  }
+
+  // Tudo conferido: só agora o contador avança
+  const counters = loadCounters(currentUser);
   counters.recv[slot] = ctr;
   saveCounters(currentUser, counters);
 
   keyLog(currentUser, `[5. DECIFRADO] mensagem de '${sender}'`, [
-    `HMAC válido com K_mac ${await fingerprint(macKey)} -> integridade e autenticidade OK`,
-    `Direção ${sender}->${currentUser} confirmada | contador ${ctr} > ${last} (último aceito)`,
-    `Decifrado com K_cifra ${await fingerprint(cipherKey)} (sessão ${sender}<->${currentUser})`,
+    `HMAC válido (K_mac ${await fingerprint(macKey)}) | direção ${sender}->${currentUser} | contador ${ctr} > ${last}`,
+    `Assinatura ECDSA de '${sender}' válida (fp ${await fingerprint(skDer)}) -> autoria comprovada (R6)`,
+    ...(group ? [`Grupo ${group.id} autenticado: ${group.members.join(", ")} (R5)`] : []),
+    `Evidência (R6): msg_id ${msgId}, assinatura ${inner.sig}`,
   ]);
 
-  const message = JSON.parse(plaintext);
-
-  return {
-    text: message.text,
-    timestamp: message.timestamp,
-  };
+  return { text, timestamp, group };
 }

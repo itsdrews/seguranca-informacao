@@ -20,6 +20,9 @@ dist/
 
 # Estado local dos clientes e do Redis
 *_counters.json
+*_contatos.json
+*_prekeys.json
+*_evidencias.jsonl
 *.json.tmp
 dump.rdb
 app.db.legado-*

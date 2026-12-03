@@ -141,8 +141,11 @@ async def websocket_endpoint(websocket: WebSocket):
                 continue
 
             content_length = len(encrypted_content)
+            # R5: os membros do grupo viajam SÓ dentro da parte cifrada.
+            # group_id aqui é apenas uma dica de roteamento, sem autenticação.
             group_id = payload.get("group_id")
-            group_members = payload.get("group_members") or []
+            if not isinstance(group_id, str):
+                group_id = None
 
             # Trunca o texto cifrado para manter o log legível
             preview = (
@@ -170,8 +173,8 @@ async def websocket_endpoint(websocket: WebSocket):
             if delivered:
                 print(f"⚡ [{now}] [MENSAGEM ENVIADA - REAL-TIME WS]")
                 if group_id:
-                    print(f" ├─ Grupo      : {group_id} ({', '.join(group_members)})")
-                    print(f" ├─ Chave usada: sessão par-a-par {user_id}<->{recipient_id} (cópia individual)")
+                    print(f" ├─ Grupo      : {group_id} (dica NÃO autenticada; membros só dentro da cifra)")
+                    print(f" ├─ Chave usada: sessão {user_id}->{recipient_id} (cópia individual)")
                 print(f" ├─ Remetente  : '{user_id}'")
                 print(f" ├─ Destino    : '{recipient_id}'")
                 print(
@@ -186,7 +189,7 @@ async def websocket_endpoint(websocket: WebSocket):
 
                 print(f"📦 [{now}] [MENSAGEM ENFILEIRADA - REDIS]")
                 if group_id:
-                    print(f" ├─ Grupo      : {group_id} ({', '.join(group_members)})")
+                    print(f" ├─ Grupo      : {group_id} (dica NÃO autenticada; membros só dentro da cifra)")
                 print(f" ├─ Remetente  : '{user_id}'")
                 print(f" ├─ Destino    : '{recipient_id}' (OFF-LINE)")
                 print(

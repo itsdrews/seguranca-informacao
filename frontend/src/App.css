@@ -570,3 +570,128 @@
   opacity: 0.6;
   cursor: not-allowed;
 }
+/* SEGURANÇA DAS CHAVES (R3) E GRUPOS (R5) */
+
+.group-button,
+.verify-button,
+.key-alert button,
+.safety-actions button {
+  background: transparent;
+  border: 1px solid #34e2ad;
+  border-radius: 8px;
+  padding: 7px 12px;
+  color: #34e2ad;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.group-button:hover,
+.verify-button:hover,
+.key-alert button:hover,
+.safety-actions button:hover {
+  background: #123b35;
+}
+
+.group-button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.group-picker {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 0 20px 14px;
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.contact-item input[type="checkbox"] {
+  accent-color: #34e2ad;
+}
+
+.contact-item--warning .contact-info span {
+  color: #fbbf24;
+}
+
+.key-alert {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  padding: 14px 28px;
+  background: #3a2a0a;
+  border-bottom: 1px solid #78530f;
+  color: #fde68a;
+  font-size: 13px;
+}
+
+.key-alert button {
+  border-color: #fbbf24;
+  color: #fbbf24;
+  white-space: nowrap;
+}
+
+.key-alert button:hover {
+  background: #4a360d;
+}
+
+.safety-panel {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  padding: 16px 28px;
+  background: #0f1726;
+  border-bottom: 1px solid #202a38;
+  font-size: 13px;
+}
+
+.safety-panel > div:first-child {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.safety-panel code {
+  font-size: 16px;
+  letter-spacing: 1px;
+  color: #34e2ad;
+  word-spacing: 6px;
+}
+
+.safety-panel span {
+  color: #94a3b8;
+}
+
+.safety-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.safety-actions button.secondary {
+  border-color: #273244;
+  color: #94a3b8;
+}
+
+.message-sender {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #34e2ad;
+}
+
+.chat-error {
+  position: fixed;
+  bottom: 90px;
+  right: 24px;
+  max-width: 420px;
+  padding: 12px;
+  border-radius: 8px;
+  background: #3b1720;
+  color: #fecaca;
+  border: 1px solid #7f1d1d;
+  cursor: pointer;
+}
