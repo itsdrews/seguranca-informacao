@@ -570,12 +570,9 @@
   opacity: 0.6;
   cursor: not-allowed;
 }
-/* SEGURANÇA DAS CHAVES (R3) E GRUPOS (R5) */
+/* CERTIFICADO DAS CHAVES E GRUPOS (R5) */
 
-.group-button,
-.verify-button,
-.key-alert button,
-.safety-actions button {
+.group-button {
   background: transparent;
   border: 1px solid #34e2ad;
   border-radius: 8px;
@@ -585,10 +582,7 @@
   cursor: pointer;
 }
 
-.group-button:hover,
-.verify-button:hover,
-.key-alert button:hover,
-.safety-actions button:hover {
+.group-button:hover {
   background: #123b35;
 }
 
@@ -625,54 +619,6 @@
   border-bottom: 1px solid #78530f;
   color: #fde68a;
   font-size: 13px;
-}
-
-.key-alert button {
-  border-color: #fbbf24;
-  color: #fbbf24;
-  white-space: nowrap;
-}
-
-.key-alert button:hover {
-  background: #4a360d;
-}
-
-.safety-panel {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 16px;
-  padding: 16px 28px;
-  background: #0f1726;
-  border-bottom: 1px solid #202a38;
-  font-size: 13px;
-}
-
-.safety-panel > div:first-child {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.safety-panel code {
-  font-size: 16px;
-  letter-spacing: 1px;
-  color: #34e2ad;
-  word-spacing: 6px;
-}
-
-.safety-panel span {
-  color: #94a3b8;
-}
-
-.safety-actions {
-  display: flex;
-  gap: 8px;
-}
-
-.safety-actions button.secondary {
-  border-color: #273244;
-  color: #94a3b8;
 }
 
 .message-sender {

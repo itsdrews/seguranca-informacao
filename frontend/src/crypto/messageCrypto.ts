@@ -7,7 +7,7 @@
  *       contador repetido é rejeitado;
  *  R5 - grupo e membros DENTRO da parte cifrada;
  *  R6 - assinatura ECDSA do conteúdo, também dentro da cifra;
- *  R3 - chaves dos contatos conferidas com as fixadas (contacts.ts).
+ *  Chaves dos contatos certificadas pela autoridade do servidor (contacts.ts).
  *
  * Mesmo formato do cli_chat.py: CLI e navegador conversam entre si.
  */
@@ -17,7 +17,7 @@ import { generateKeyPair, exportPublicKey, importPublicKey } from "./ecdh";
 import { encryptBlowfish, decryptBlowfish } from "./blowfish";
 import { signMessage, verifyMessage } from "./hmac";
 import { fingerprint, keyLog } from "./keyLog";
-import { fetchBundle, pinnedKeys } from "./contacts";
+import { fetchBundle, pinnedKeys, refreshContact } from "./contacts";
 import {
   PROTOCOL_VERSION,
   contentSignatureMessage,
@@ -264,7 +264,7 @@ function reject(user: string, title: string, lines: string[], error: string): ne
 }
 
 async function decryptNow(
-  currentUser: string, sender: string, encryptedContent: string
+  currentUser: string, sender: string, encryptedContent: string, retry = true
 ): Promise<DecryptedMessage> {
   const packet = JSON.parse(new TextDecoder().decode(fromB64(encryptedContent)));
   const { ctr, spk_id: spkId } = packet;
@@ -289,8 +289,12 @@ async function decryptNow(
     macInput(sender, currentUser, ctr, ekDer, spkId, iv, ciphertext), tag, macKey
   );
   if (!valid) {
-    // o remetente pode ter trocado de chave enquanto eu estava offline
-    await fetchBundle(currentUser, sender).catch(() => undefined);
+    // O remetente pode ter trocado de chaves enquanto eu estava offline:
+    // se o servidor tiver chaves novas CERTIFICADAS, atualiza e tenta de novo
+    if (retry && (await refreshContact(currentUser, sender).catch(() => false))) {
+      forgetSessions(currentUser, sender);
+      return decryptNow(currentUser, sender, encryptedContent, false);
+    }
     reject(currentUser, `[AUTENTICAÇÃO FALHOU] pacote atribuído a '${sender}'`, [
       `HMAC não confere com a direção ${sender}->${currentUser} (contador ${ctr})`,
       "Causa provável: adulteração, chave errada ou REFLEXÃO",

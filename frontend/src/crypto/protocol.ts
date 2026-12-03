@@ -13,7 +13,7 @@ const PREKEY_LABEL = "vorcar-prekey-v1";
 const MAC_LABEL = "vorcar-mac-v2";
 const SIG_LABEL = "vorcar-msg-sig-v2";
 const KDF_LABEL = "vorcar-e2e-v2";
-const SAFETY_LABEL = "vorcar-safety-v1";
+const CERT_LABEL = "vorcar-keycert-v1";
 
 const encoder = new TextEncoder();
 
@@ -92,6 +92,15 @@ export function prekeyMessage(user: string, prekeyId: number, spkDer: Uint8Array
   return concat(field(encoder.encode(PREKEY_LABEL)), text(user), u64(prekeyId), field(spkDer));
 }
 
+// ---------------- Autoridade do servidor: certificado das chaves ----------------
+
+/** Assinada pela AUTORIDADE do servidor: "estas são as chaves de <user>". */
+export function keyCertificateMessage(
+  user: string, ikDer: Uint8Array, skDer: Uint8Array, issuedAt: number
+): Uint8Array {
+  return concat(field(encoder.encode(CERT_LABEL)), text(user), field(ikDer), field(skDer), u64(issuedAt));
+}
+
 // ---------------- R7: derivação X3DH ----------------
 
 function sessionInfo(sender: string, recipient: string, spkId: number, ekDer: Uint8Array): Uint8Array {
@@ -161,24 +170,4 @@ export function contentSignatureMessage(
     text(timestamp), text(body), text(group),
     text([...members].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).join("\n"))
   );
-}
-
-// ---------------- R3: número de segurança ----------------
-
-export async function safetyNumber(
-  userA: string, ikA: Uint8Array, skA: Uint8Array,
-  userB: string, ikB: Uint8Array, skB: Uint8Array
-): Promise<string> {
-  const parts = [
-    { name: userA, ik: ikA, sk: skA },
-    { name: userB, ik: ikB, sk: skB },
-  ].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-
-  const data = concat(
-    field(encoder.encode(SAFETY_LABEL)),
-    ...parts.flatMap((p) => [text(p.name), field(p.ik), field(p.sk)])
-  );
-  const number = BigInt("0x" + hex(await sha256(data))) % 10n ** 60n;
-  const digits = number.toString().padStart(60, "0");
-  return digits.match(/.{5}/g)!.join(" ");
 }

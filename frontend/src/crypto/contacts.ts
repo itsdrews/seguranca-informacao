@@ -1,29 +1,32 @@
 /**
- * contacts.ts - Fixação das chaves dos contatos (TOFU) e número de segurança (R3).
+ * contacts.ts - Chaves dos contatos CERTIFICADAS pela autoridade do servidor.
  *
- * Na primeira conversa, as chaves públicas do contato (identidade ECDH e
- * assinatura ECDSA) são FIXADAS neste navegador. Se o servidor passar a
- * entregar chaves diferentes, o contato fica BLOQUEADO até o usuário
- * confirmar a troca por outro canal ("Confiar na nova chave").
- * Espelho do que o CLI faz em <usuario>_contatos.json.
+ * Sem nenhum passo manual: o servidor tem uma autoridade que assina (usuário,
+ * chave ECDH, chave ECDSA) no cadastro e em cada troca de chaves. O navegador
+ * obtém a chave pública dessa autoridade por HTTPS (com o certificado TLS
+ * verificado) e:
+ *   - aceita automaticamente as chaves de qualquer contato com certificado válido,
+ *     inclusive depois de uma troca de chaves;
+ *   - RECUSA as que não têm certificado válido (banco adulterado, servidor impostor).
+ *
+ * Espelho do que o CLI faz (cli_chat.py, fetch_bundle).
  */
 
-import { getKeyBundle } from "../services/api";
+import { API_URL, getAuthority, getKeyBundle } from "../services/api";
 import { fromB64, ownPublicKeys, toB64 } from "./identity";
 import { fingerprint, keyLog } from "./keyLog";
-import { ecdsaVerify, fingerprintFull, prekeyMessage, safetyNumber } from "./protocol";
+import { ecdsaVerify, fingerprintFull, keyCertificateMessage, prekeyMessage } from "./protocol";
 
 export type ContactRecord = {
-  ik: string;          // SHA-256 completo da chave ECDH fixada
-  sk: string;          // SHA-256 completo da chave ECDSA fixada
-  ikDer: string;       // chaves fixadas (base64 DER)
+  ik: string;          // SHA-256 completo da chave ECDH certificada
+  sk: string;          // SHA-256 completo da chave ECDSA certificada
+  ikDer: string;       // chaves certificadas (base64 DER)
   skDer: string;
-  verificado: boolean;
-  alterado: boolean;   // o servidor entregou chaves diferentes das fixadas
-  fixadoEm: string;
+  certificadoEm: number;
+  invalido?: boolean;  // o servidor entregou chaves SEM certificado válido
 };
 
-export type ContactState = "novo" | "nao-verificado" | "verificado" | "alterado";
+export type ContactState = "novo" | "certificado" | "invalido";
 
 export type KeyBundle = {
   ikDer: Uint8Array;
@@ -32,11 +35,11 @@ export type KeyBundle = {
   spkDer: Uint8Array | null;
 };
 
-export class KeyChangedError extends Error {
+export class UntrustedKeyError extends Error {
   peer: string;
 
   constructor(peer: string) {
-    super(`A chave de '${peer}' mudou. Confirme por outro canal antes de confiar.`);
+    super(`As chaves de '${peer}' não têm certificado válido da autoridade do servidor.`);
     this.peer = peer;
   }
 }
@@ -57,15 +60,14 @@ function saveContacts(user: string, contacts: Record<string, ContactRecord>): vo
   try {
     localStorage.setItem(storageKey(user), JSON.stringify(contacts));
   } catch {
-    console.warn("Não foi possível salvar as chaves fixadas dos contatos.");
+    console.warn("Não foi possível salvar as chaves dos contatos.");
   }
 }
 
 export function contactState(user: string, peer: string): ContactState {
   const c = loadContacts(user)[peer];
   if (!c) return "novo";
-  if (c.alterado) return "alterado";
-  return c.verificado ? "verificado" : "nao-verificado";
+  return c.invalido ? "invalido" : "certificado";
 }
 
 // Avisa a interface quando o estado de um contato muda
@@ -81,11 +83,51 @@ function notify(): void {
   listeners.forEach((l) => l());
 }
 
-/**
- * Busca as chaves de 'peer' no servidor e confere com as fixadas.
- * trustNew = true re-fixa as chaves atuais (usuário confirmou a troca).
- */
-export async function fetchBundle(user: string, peer: string, trustNew = false): Promise<KeyBundle> {
+// ---------------- autoridade do servidor ----------------
+
+let authorityDer: Uint8Array | null = null;
+
+async function authority(user: string): Promise<Uint8Array> {
+  if (!authorityDer) {
+    const data = await getAuthority();
+    authorityDer = fromB64(data.public_key);
+    keyLog(user, "[AUTORIDADE DO SERVIDOR] chave obtida", [
+      `Fingerprint : ${await fingerprint(authorityDer)}`,
+      API_URL.startsWith("https")
+        ? "Obtida por HTTPS: certificado TLS do servidor verificado pelo navegador"
+        : "⚠️ Obtida SEM TLS: um intermediário poderia trocá-la",
+      "Toda chave de contato precisa de um certificado desta autoridade",
+    ]);
+  }
+  return authorityDer;
+}
+
+async function checkCertificate(
+  user: string, peer: string, ikDer: Uint8Array, skDer: Uint8Array,
+  certificate: string | null, certifiedAt: number | null
+): Promise<number> {
+  const valid =
+    !!certificate &&
+    Number.isSafeInteger(certifiedAt) &&
+    (await ecdsaVerify(
+      await authority(user),
+      keyCertificateMessage(peer, ikDer, skDer, certifiedAt as number),
+      fromB64(certificate)
+    ));
+
+  if (!valid) {
+    keyLog(user, `⛔ [CERTIFICADO INVÁLIDO] chaves de '${peer}'`, [
+      `ECDH (fp) ${await fingerprint(ikDer)} / ECDSA (fp) ${await fingerprint(skDer)}`,
+      "Sem certificado válido da autoridade do servidor: chaves RECUSADAS",
+      "Causa provável: banco adulterado ou servidor impostor",
+    ]);
+    throw new UntrustedKeyError(peer);
+  }
+  return certifiedAt as number;
+}
+
+/** Busca as chaves de 'peer' e só as aceita com certificado da autoridade. */
+export async function fetchBundle(user: string, peer: string): Promise<KeyBundle> {
   const data = await getKeyBundle(peer);
   if (!data || !data.sign_public_key) {
     throw new Error(`Chaves de '${peer}' indisponíveis.`);
@@ -93,38 +135,43 @@ export async function fetchBundle(user: string, peer: string, trustNew = false):
 
   const ikDer = fromB64(data.public_key);
   const skDer = fromB64(data.sign_public_key);
-  const ik = await fingerprintFull(ikDer);
-  const sk = await fingerprintFull(skDer);
-
   const contacts = loadContacts(user);
-  const pinned = contacts[peer];
+  const known = contacts[peer];
 
-  if (!pinned || trustNew) {
-    contacts[peer] = {
-      ik, sk, ikDer: toB64(ikDer), skDer: toB64(skDer),
-      verificado: false, alterado: false, fixadoEm: new Date().toISOString(),
-    };
-    saveContacts(user, contacts);
-    notify();
-    keyLog(user, `[CONTATO ${pinned ? "RE-FIXADO" : "NOVO"}] '${peer}' (R3)`, [
-      `ECDH  (fp) : ${await fingerprint(ikDer)}`,
-      `ECDSA (fp) : ${await fingerprint(skDer)}`,
-      "Chaves FIXADAS neste navegador (não verificadas). Use \"Verificar\" para comparar o número de segurança",
-    ]);
-  } else if (pinned.ik !== ik || pinned.sk !== sk) {
-    if (!pinned.alterado) {
-      pinned.alterado = true;
+  let issuedAt: number;
+  try {
+    issuedAt = await checkCertificate(user, peer, ikDer, skDer, data.key_certificate, data.certified_at);
+  } catch (err) {
+    if (known && !known.invalido) {
+      known.invalido = true;
       saveContacts(user, contacts);
       notify();
     }
-    keyLog(user, `⚠️ [CHAVE DE CONTATO MUDOU] '${peer}' (R3)`, [
-      `Fixada  : ECDH ${pinned.ik.slice(0, 16)}… / ECDSA ${pinned.sk.slice(0, 16)}…`,
-      `Servidor: ECDH ${ik.slice(0, 16)}… / ECDSA ${sk.slice(0, 16)}…`,
-      "Envio e recebimento BLOQUEADOS para este contato",
-    ]);
-    throw new KeyChangedError(peer);
-  } else if (pinned.alterado) {
-    throw new KeyChangedError(peer);
+    throw err;
+  }
+
+  const ik = await fingerprintFull(ikDer);
+  const sk = await fingerprintFull(skDer);
+  const emitido = new Date(issuedAt * 1000).toLocaleString("pt-BR");
+
+  if (!known || known.ik !== ik || known.sk !== sk || known.invalido) {
+    if (!known) {
+      keyLog(user, `[CONTATO NOVO] '${peer}': chaves certificadas`, [
+        `ECDH  (fp) : ${await fingerprint(ikDer)}`,
+        `ECDSA (fp) : ${await fingerprint(skDer)}`,
+        `Certificado da autoridade do servidor válido (emitido em ${emitido})`,
+        `Nenhuma verificação manual: a autoridade garante que estas chaves são de '${peer}'`,
+      ]);
+    } else if (known.ik !== ik || known.sk !== sk) {
+      keyLog(user, `🔄 [CHAVES DO CONTATO ATUALIZADAS] '${peer}'`, [
+        `ECDH : ${known.ik.slice(0, 16)}… -> ${ik.slice(0, 16)}…`,
+        `ECDSA: ${known.sk.slice(0, 16)}… -> ${sk.slice(0, 16)}…`,
+        `Troca certificada pela autoridade do servidor (emitido em ${emitido}): aceita automaticamente`,
+      ]);
+    }
+    contacts[peer] = { ik, sk, ikDer: toB64(ikDer), skDer: toB64(skDer), certificadoEm: issuedAt };
+    saveContacts(user, contacts);
+    notify();
   }
 
   let spkDer: Uint8Array | null = null;
@@ -135,7 +182,7 @@ export async function fetchBundle(user: string, peer: string, trustNew = false):
     );
     if (!valid) {
       keyLog(user, `⛔ [PRÉ-CHAVE INVÁLIDA] '${peer}'`, [
-        `Pré-chave ${data.prekey_id} sem assinatura válida da chave fixada de '${peer}'`,
+        `Pré-chave ${data.prekey_id} sem assinatura válida da chave certificada de '${peer}'`,
         "Possível adulteração pelo servidor: sessão NÃO criada",
       ]);
       throw new Error(`Pré-chave de '${peer}' com assinatura inválida.`);
@@ -145,34 +192,32 @@ export async function fetchBundle(user: string, peer: string, trustNew = false):
   return { ikDer, skDer, spkId: data.prekey_id, spkDer };
 }
 
-/** Chaves FIXADAS do contato; na primeira vez busca e fixa (TOFU). */
+/** Últimas chaves certificadas vistas do contato (busca na primeira vez). */
 export async function pinnedKeys(user: string, peer: string): Promise<{ ikDer: Uint8Array; skDer: Uint8Array }> {
   let c = loadContacts(user)[peer];
-  if (!c) {
+  if (!c || c.invalido) {
     await fetchBundle(user, peer);
     c = loadContacts(user)[peer];
   }
-  if (c.alterado) throw new KeyChangedError(peer);
   return { ikDer: fromB64(c.ikDer), skDer: fromB64(c.skDer) };
 }
 
-export async function trustContact(user: string, peer: string): Promise<void> {
-  await fetchBundle(user, peer, true);
+/** Busca de novo as chaves do contato; true se mudaram (troca certificada). */
+export async function refreshContact(user: string, peer: string): Promise<boolean> {
+  const before = loadContacts(user)[peer];
+  await fetchBundle(user, peer);
+  const after = loadContacts(user)[peer];
+  return !before || before.ik !== after.ik || before.sk !== after.sk;
 }
 
-export function confirmContact(user: string, peer: string): void {
-  const contacts = loadContacts(user);
-  if (!contacts[peer]) throw new Error(`'${peer}' ainda não foi fixado.`);
-  contacts[peer].verificado = true;
-  saveContacts(user, contacts);
-  notify();
-  keyLog(user, `✅ [CONTATO VERIFICADO] '${peer}' (R3)`, [
-    "Número de segurança conferido pelos dois lados fora do sistema",
-  ]);
-}
-
-export async function contactSafetyNumber(user: string, peer: string): Promise<string> {
+/** Confere se o servidor certificou as MINHAS chaves atuais. */
+export async function verifyOwnCertificate(user: string): Promise<void> {
+  const data = await getKeyBundle(user);
+  if (!data) return;
   const own = await ownPublicKeys(user);
-  const theirs = await pinnedKeys(user, peer);
-  return safetyNumber(user, own.ik, own.sk, peer, theirs.ikDer, theirs.skDer);
+  const issuedAt = await checkCertificate(user, user, own.ik, own.sk, data.key_certificate, data.certified_at);
+  keyLog(user, "[MEU CERTIFICADO] chaves certificadas pela autoridade do servidor", [
+    `Emitido em ${new Date(issuedAt * 1000).toLocaleString("pt-BR")} sobre ECDH ${await fingerprint(own.ik)} e ECDSA ${await fingerprint(own.sk)}`,
+    "É este certificado que os contatos conferem, sem nenhum passo manual",
+  ]);
 }

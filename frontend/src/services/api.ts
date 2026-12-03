@@ -10,6 +10,8 @@ export type KeyBundleResponse = {
   prekey_public: string | null;
   prekey_id: number | null;
   prekey_signature: string | null;
+  key_certificate: string | null;
+  certified_at: number | null;
 };
 type ChallengeResponse = { nonce: string; expires_in: number };
 type TokenResponse = { access_token: string; token_type: string; expires_in: number };
@@ -128,6 +130,16 @@ export async function getKeyBundle(userId: string): Promise<KeyBundleResponse | 
     throw new HttpError(response.status, `Erro ao consultar chaves: ${response.status}`);
   }
 
+  return response.json();
+}
+
+// Chave pública da autoridade do servidor que certifica as chaves dos usuários.
+// Confiável porque vem por HTTPS (o navegador verifica o certificado TLS).
+export async function getAuthority(): Promise<{ public_key: string; fingerprint: string }> {
+  const response = await fetch(`${API_URL}/authority`);
+  if (!response.ok) {
+    throw new HttpError(response.status, `Erro ao obter a autoridade: ${response.status}`);
+  }
   return response.json();
 }
 

@@ -9,7 +9,7 @@ Chaves de cada usuário (todas P-256):
 
 Arquivos de estado (todos locais, fora do git):
   <usuario>_counters.json   contadores anti-replay (R4)
-  <usuario>_contatos.json   chaves fixadas dos contatos (R3)
+  <usuario>_contatos.json   últimas chaves certificadas vistas de cada contato
   <usuario>_evidencias.jsonl mensagens recebidas com assinatura (R6)
   <usuario>_historico.jsonl  histórico das conversas (só neste computador)
 
@@ -86,8 +86,8 @@ def klog(user: str, title: str, lines: list[str]):
   print("> ", end="", flush=True)
 
 
-class KeyChangedError(ValueError):
-  """A chave de um contato não confere com a que foi fixada (R3)."""
+class UntrustedKeyError(ValueError):
+  """As chaves de um contato não têm certificado válido da autoridade do servidor."""
 
 
 def tls_settings() -> tuple[str | bool, ssl.SSLContext | None]:
@@ -154,7 +154,7 @@ class ChatClient:
     self.counters_file = f"{user_id}_counters.json"
     self.counters = self._load_json(self.counters_file, {"send": {}, "recv": {}})
 
-    # R3: chaves fixadas dos contatos
+    # Últimas chaves certificadas vistas de cada contato (para notar trocas)
     self.contacts_file = f"{user_id}_contatos.json"
     self.contacts: dict[str, dict] = self._load_json(self.contacts_file, {})
 
@@ -164,6 +164,9 @@ class ChatClient:
     # Histórico local: o servidor não tem como devolver mensagens legíveis
     # (criptografia ponta a ponta + sigilo futuro), então cada cliente guarda o seu
     self.history_file = f"{user_id}_historico.jsonl"
+
+    # Chave pública da autoridade do servidor (obtida por HTTPS em /authority)
+    self.authority_der: bytes | None = None
 
     self.http = requests.Session()
     # Ignora REQUESTS_CA_BUNDLE / proxies do ambiente: senão o requests troca a
@@ -398,11 +401,16 @@ class ChatClient:
         f"ECDH  : {old_ik_fp} -> {fp(der(new_ik))}",
         f"ECDSA : {old_sk_fp} -> {fp(der(new_sk))}",
         "Autorização: assinatura da chave ANTIGA + token do dono",
-        "Os contatos vão receber o alerta de chave alterada (R3)",
+        "Novo certificado emitido pela autoridade: os contatos aceitam a troca sozinhos",
     ])
     self.publish_prekey()
+    self.verify_own_certificate()
 
-  # ---------------- R3: chaves dos contatos ----------------
+  # ---------------- Chaves dos contatos: certificadas pela autoridade ----------------
+  #
+  # Sem nenhum passo manual: o servidor tem uma AUTORIDADE que assina (usuário,
+  # IK, SK) no cadastro e em cada troca de chaves. O cliente aceita qualquer
+  # chave com certificado válido e recusa as que não têm.
 
   def fetch_server_keys_list(self) -> list[str]:
     try:
@@ -413,44 +421,75 @@ class ChatClient:
       print(f"❌ Erro ao consultar servidor: {e}")
     return []
 
-  def fetch_bundle(self, peer: str, *, trust_new: bool = False) -> dict:
-    """Busca as chaves de 'peer' e confere com as fixadas (TOFU)."""
+  def fetch_authority(self) -> bytes:
+    """Chave da autoridade, confiável porque vem por HTTPS com o TLS verificado."""
+    if self.authority_der is None:
+      resp = self.http.get(f"{HTTP_URL}/authority")
+      resp.raise_for_status()
+      authority_der = base64.b64decode(resp.json()["public_key"])
+      import_public_p256(authority_der)
+      self.authority_der = authority_der
+      klog(self.user_id, "[AUTORIDADE DO SERVIDOR] chave obtida", [
+          f"Fingerprint : {fp(authority_der)}",
+          ("Obtida por HTTPS: certificado TLS do servidor verificado (CA do mkcert)"
+           if HTTP_URL.startswith("https") else
+           "⚠️ Obtida SEM TLS: um intermediário poderia trocá-la"),
+          "Toda chave de contato precisa de um certificado desta autoridade",
+      ])
+    return self.authority_der
+
+  def _check_certificate(self, peer: str, ik_der: bytes, sk_der: bytes, data: dict) -> int:
+    cert, issued_at = data.get("key_certificate"), data.get("certified_at")
+    valid = bool(cert) and isinstance(issued_at, int) and P.ecdsa_verify(
+        self.fetch_authority(),
+        P.key_certificate_message(peer, ik_der, sk_der, issued_at),
+        base64.b64decode(cert),
+    )
+    if not valid:
+      self._forget_sessions(peer)
+      klog(self.user_id, f"⛔ [CERTIFICADO INVÁLIDO] chaves de '{peer}'", [
+          f"ECDH (fp) {fp(ik_der)} / ECDSA (fp) {fp(sk_der)}",
+          "Sem certificado válido da autoridade do servidor: chaves RECUSADAS",
+          "Causa provável: banco adulterado ou servidor impostor",
+      ])
+      raise UntrustedKeyError(f"as chaves de '{peer}' não têm certificado válido da autoridade.")
+    return issued_at
+
+  def fetch_bundle(self, peer: str) -> dict:
+    """Busca as chaves de 'peer' e só as aceita com certificado da autoridade."""
     resp = self.http.get(f"{HTTP_URL}/keys/{peer}")
     if resp.status_code != 200:
       raise ValueError(f"chaves de '{peer}' indisponíveis (HTTP {resp.status_code}).")
     data = resp.json()
     ik_der = base64.b64decode(data["public_key"])
     sk_der = base64.b64decode(data["sign_public_key"])
+    issued_at = self._check_certificate(peer, ik_der, sk_der, data)
     ik_full, sk_full = P.fingerprint_full(ik_der), P.fingerprint_full(sk_der)
+    emitido = datetime.fromtimestamp(issued_at).strftime("%d/%m/%Y %H:%M:%S")
 
-    pinned = self.contacts.get(peer)
-    if pinned is None or trust_new:
+    known = self.contacts.get(peer)
+    if known is None or known["ik"] != ik_full or known["sk"] != sk_full:
+      if known is None:
+        klog(self.user_id, f"[CONTATO NOVO] '{peer}': chaves certificadas", [
+            f"ECDH  (fp) : {fp(ik_der)}",
+            f"ECDSA (fp) : {fp(sk_der)}",
+            f"Certificado da autoridade do servidor válido (emitido em {emitido})",
+            "Nenhuma verificação manual: a autoridade garante que estas chaves são de "
+            f"'{peer}'",
+        ])
+      else:
+        self._forget_sessions(peer)
+        klog(self.user_id, f"🔄 [CHAVES DO CONTATO ATUALIZADAS] '{peer}'", [
+            f"ECDH : {known['ik'][:16]}… -> {ik_full[:16]}…",
+            f"ECDSA: {known['sk'][:16]}… -> {sk_full[:16]}…",
+            f"Troca certificada pela autoridade do servidor (emitido em {emitido}): "
+            "aceita automaticamente",
+        ])
       self.contacts[peer] = {
           "ik": ik_full, "sk": sk_full, "ik_der": b64(ik_der), "sk_der": b64(sk_der),
-          "verificado": False, "alterado": False,
-          "fixado_em": datetime.now().isoformat(timespec="seconds"),
+          "certificado_em": issued_at,
       }
       self._save_contacts()
-      klog(self.user_id, f"[CONTATO {'RE-FIXADO' if pinned else 'NOVO'}] '{peer}' (R3)", [
-          f"ECDH  (fp) : {fp(ik_der)}",
-          f"ECDSA (fp) : {fp(sk_der)}",
-          "Chaves FIXADAS neste cliente (não verificadas). "
-          f"Use /verificar {peer} para comparar o número de segurança",
-      ])
-    elif pinned["ik"] != ik_full or pinned["sk"] != sk_full:
-      self._forget_sessions(peer)
-      pinned["alterado"] = True
-      self._save_contacts()
-      klog(self.user_id, f"⚠️ [CHAVE DE CONTATO MUDOU] '{peer}' (R3)", [
-          f"Fixada  : ECDH {pinned['ik'][:16]}… / ECDSA {pinned['sk'][:16]}…",
-          f"Servidor: ECDH {ik_full[:16]}… / ECDSA {sk_full[:16]}…",
-          "Envio e recebimento BLOQUEADOS para este contato",
-          f"Confirme com '{peer}' por outro canal e use /confiar {peer}",
-      ])
-      raise KeyChangedError(f"a chave de '{peer}' mudou; use /confiar {peer} após confirmar.")
-
-    if pinned and pinned.get("alterado") and not trust_new:
-      raise KeyChangedError(f"'{peer}' está bloqueado por troca de chave; use /confiar {peer}.")
 
     bundle = {"ik_der": ik_der, "sk_der": sk_der, "ik": import_public_p256(ik_der),
               "spk_id": data.get("prekey_id"), "spk_der": None, "spk": None}
@@ -459,7 +498,7 @@ class ChatClient:
       sig = base64.b64decode(data["prekey_signature"])
       if not P.ecdsa_verify(sk_der, P.prekey_message(peer, bundle["spk_id"], spk_der), sig):
         klog(self.user_id, f"⛔ [PRÉ-CHAVE INVÁLIDA] '{peer}'", [
-            f"Pré-chave {bundle['spk_id']} sem assinatura válida da chave fixada de '{peer}'",
+            f"Pré-chave {bundle['spk_id']} sem assinatura válida da chave certificada de '{peer}'",
             "Possível adulteração pelo servidor: sessão NÃO criada",
         ])
         raise ValueError(f"pré-chave de '{peer}' com assinatura inválida.")
@@ -467,37 +506,34 @@ class ChatClient:
     return bundle
 
   def pinned_keys(self, peer: str) -> tuple[bytes, bytes]:
-    """IK e SK FIXADAS do contato; na primeira vez, busca e fixa (TOFU)."""
+    """Últimas chaves certificadas vistas do contato (busca na primeira vez)."""
     c = self.contacts.get(peer)
     if c is None or "ik_der" not in c:
       self.fetch_bundle(peer)
       c = self.contacts[peer]
-    if c.get("alterado"):
-      raise KeyChangedError(f"'{peer}' está bloqueado por troca de chave; use /confiar {peer}.")
     return base64.b64decode(c["ik_der"]), base64.b64decode(c["sk_der"])
+
+  def refresh_contact(self, peer: str) -> bool:
+    """Busca de novo as chaves do contato; True se mudaram."""
+    before = self.contacts.get(peer, {}).get("ik"), self.contacts.get(peer, {}).get("sk")
+    self.fetch_bundle(peer)
+    return before != (self.contacts[peer]["ik"], self.contacts[peer]["sk"])
+
+  def verify_own_certificate(self) -> None:
+    """Confere se o servidor certificou as MINHAS chaves atuais."""
+    data = self.http.get(f"{HTTP_URL}/keys/{self.user_id}").json()
+    issued_at = self._check_certificate(
+        self.user_id, der(self.private_key), der(self.sign_key), data)
+    klog(self.user_id, "[MEU CERTIFICADO] chaves certificadas pela autoridade do servidor", [
+        f"Emitido em {datetime.fromtimestamp(issued_at).strftime('%d/%m/%Y %H:%M:%S')} "
+        f"sobre ECDH {fp(der(self.private_key))} e ECDSA {fp(der(self.sign_key))}",
+        "É este certificado que os contatos conferem, sem nenhum passo manual",
+    ])
 
   def _forget_sessions(self, peer: str) -> None:
     self.send_sessions.pop(peer, None)
     for key in [k for k in self.recv_sessions if k[0] == peer]:
       del self.recv_sessions[key]
-
-  def trust_contact(self, peer: str) -> None:
-    self._forget_sessions(peer)
-    self.fetch_bundle(peer, trust_new=True)
-
-  def safety_number(self, peer: str) -> str:
-    ik_der, sk_der = self.pinned_keys(peer)
-    return P.safety_number(self.user_id, der(self.private_key), der(self.sign_key),
-                           peer, ik_der, sk_der)
-
-  def confirm_contact(self, peer: str) -> None:
-    if peer not in self.contacts:
-      raise ValueError(f"'{peer}' ainda não foi fixado; use /verificar {peer} antes.")
-    self.contacts[peer]["verificado"] = True
-    self._save_contacts()
-    klog(self.user_id, f"✅ [CONTATO VERIFICADO] '{peer}' (R3)", [
-        "Número de segurança conferido pelos dois lados fora do sistema",
-    ])
 
   # ---------------- R7: sessões ----------------
 
@@ -604,7 +640,8 @@ class ChatClient:
     klog(self.user_id, f"⛔ {title}", lines)
     raise ValueError(error)
 
-  def decrypt_from(self, sender_id: str, payload_b64: str) -> tuple[str, str, dict | None]:
+  def decrypt_from(self, sender_id: str, payload_b64: str,
+                   _retry: bool = True) -> tuple[str, str, dict | None]:
     packet = json.loads(base64.b64decode(payload_b64).decode("utf-8"))
     ctr, spk_id = packet.get("ctr"), packet.get("spk_id")
     if (packet.get("v") != P.PROTOCOL_VERSION or not isinstance(ctr, int) or ctr < 1
@@ -622,10 +659,10 @@ class ChatClient:
     # R4: direção e contador no HMAC
     if not self.authenticator.verify(P.mac_input(
         sender_id, self.user_id, ctr, ek_der, spk_id, iv, ciphertext), k_mac, tag):
-      try:   # o remetente pode ter trocado de chave enquanto eu estava offline
-        self.fetch_bundle(sender_id)
-      except Exception:
-        pass
+      # O remetente pode ter trocado de chaves enquanto eu estava offline:
+      # se o servidor tiver chaves novas CERTIFICADAS, atualiza e tenta de novo
+      if _retry and self.refresh_contact(sender_id):
+        return self.decrypt_from(sender_id, payload_b64, _retry=False)
       self._reject(f"[AUTENTICAÇÃO FALHOU] pacote atribuído a '{sender_id}'", [
           f"HMAC não confere com a direção {sender_id}->{self.user_id} (contador {ctr})",
           "Causa provável: adulteração, chave errada ou REFLEXÃO",
@@ -716,9 +753,9 @@ async def receive_loop(ws, client: ChatClient):
       peer = data.get("user_id")
       if peer in client.contacts and peer != client.user_id:
         try:
-          client.fetch_bundle(peer)
-        except KeyChangedError:
-          pass
+          client.refresh_contact(peer)   # troca certificada: aceita sozinha
+        except UntrustedKeyError:
+          pass                           # já registrado como CERTIFICADO INVÁLIDO
         except Exception as e:
           print(f"\r⚠️ Não foi possível conferir as chaves de {peer}: {e}\n> ", end="", flush=True)
       continue
@@ -750,9 +787,8 @@ async def send_loop(ws, client: ChatClient):
         users = client.fetch_server_keys_list()
         print("\n📋 [USUÁRIOS COM CHAVES NO SERVIDOR]:")
         for u in users or []:
-          c = client.contacts.get(u)
-          estado = ("✅ verificado" if c and c["verificado"]
-                    else "📌 fixado, não verificado" if c else "🌐 ainda não contatado")
+          estado = ("✅ chaves certificadas pela autoridade" if u in client.contacts
+                    else "🌐 ainda não contatado")
           print(f" ├─ {u} ({estado})")
         if not users:
           print(" └─ Nenhum outro usuário cadastrado no momento.")
@@ -771,19 +807,6 @@ async def send_loop(ws, client: ChatClient):
           client.print_history(client.conversation_id())
         print("> ", end="", flush=True)
 
-      elif args[0] == "/verificar" and len(args) == 2:
-        number = client.safety_number(args[1])
-        print(f"\n🔢 [NÚMERO DE SEGURANÇA] {client.user_id} <-> {args[1]} (R3)")
-        print(f"   {number[:35]}\n   {number[36:]}")
-        print(f"   Compare com '{args[1]}' pessoalmente ou por outro canal.")
-        print(f"   Se for igual nos dois lados: /confirmar {args[1]}\n> ", end="", flush=True)
-
-      elif args[0] == "/confirmar" and len(args) == 2:
-        client.confirm_contact(args[1])
-
-      elif args[0] == "/confiar" and len(args) == 2:
-        client.trust_contact(args[1])
-
       elif args[0] == "/historico":
         conversa = args[1] if len(args) > 1 else client.conversation_id()
         if not conversa:
@@ -801,10 +824,12 @@ async def send_loop(ws, client: ChatClient):
       elif args[0] == "/status":
         print(f"\n🎯 Destinatários ativos: {', '.join(sorted(client.active_recipients)) or 'Nenhum'}")
         print(f"🗝️  Pré-chaves guardadas: {', '.join(map(str, sorted(client.prekeys))) or 'nenhuma'}")
-        print("📌 Contatos fixados:")
+        print("🏛️  Contatos (chaves certificadas pela autoridade do servidor):")
         for peer, c in sorted(client.contacts.items()):
-          print(f"   ├─ {peer}: {'✅ verificado' if c['verificado'] else 'não verificado'}"
-                f" (ECDH {c['ik'][:16]}…)")
+          emitido = c.get("certificado_em")
+          quando = (datetime.fromtimestamp(emitido).strftime("%d/%m/%Y %H:%M")
+                    if isinstance(emitido, int) else "?")
+          print(f"   ├─ {peer}: ECDH {c['ik'][:16]}… (certificado em {quando})")
         print("> ", end="", flush=True)
 
       elif args[0] == "/ajuda":
@@ -861,13 +886,10 @@ def print_help():
   print("📌 COMANDOS DISPONÍVEIS:")
   print(" /keys                  - Lista usuários e o estado das chaves")
   print(" /chat <u1> [u2 ...]    - Conversa privada ou em grupo")
-  print(" /verificar <usuario>   - Mostra o número de segurança (R3)")
-  print(" /confirmar <usuario>   - Marca o contato como verificado")
-  print(" /confiar <usuario>     - Aceita a NOVA chave de um contato")
   print(" /rotacionar            - Troca as próprias chaves (R2)")
   print(" /prekey                - Publica uma nova pré-chave (R7)")
   print(" /historico [conversa]  - Mostra o histórico local da conversa")
-  print(" /status                - Destinatários, pré-chaves e contatos")
+  print(" /status                - Destinatários, pré-chaves e contatos certificados")
   print(" /ajuda                 - Exibe esta mensagem")
   print(" /sair                  - Encerra o chat")
   print("=" * 60 + "\n")
@@ -906,6 +928,7 @@ async def main():
     print(f"❌ [ACESSO NEGADO] {e}")
     return
   client.publish_prekey()
+  client.verify_own_certificate()
   print("✅ Autenticado.")
 
   try:

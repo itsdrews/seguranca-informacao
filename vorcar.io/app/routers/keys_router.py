@@ -23,6 +23,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+import authority
 from crypto.protocol import (
     ecdsa_verify,
     prekey_message,
@@ -185,6 +186,10 @@ async def deposit_public_key(
         "Pré-chave antiga : descartada (o dono publica outra)",
     ]
 
+  # Autoridade do servidor certifica (usuário, IK, SK): é o que os outros
+  # clientes conferem, sem nenhuma verificação manual
+  record.key_certificate, record.certified_at = authority.issue(user_id, raw, raw_sign)
+
   try:
     db.commit()
   except IntegrityError:
@@ -199,6 +204,7 @@ async def deposit_public_key(
       f"ECDH  fingerprint: {_fp(raw)}",
       f"ECDSA fingerprint: {_fp(raw_sign)}",
       "Prova de posse   : assinatura de cadastro válida ✅",
+      f"Certificado      : emitido pela autoridade do servidor (fp {authority.fingerprint()})",
       "O servidor guarda APENAS chaves públicas; evento registrado em key_history",
   ])
 
@@ -302,6 +308,7 @@ def get_public_key(
       f"Identidade ECDH (fp) : {_fp(record.public_key)}",
       f"Assinatura ECDSA (fp): {_fp(record.sign_public_key) if record.sign_public_key else '-'}",
       f"Pré-chave            : {('id ' + str(record.prekey_id) + ', fp ' + _fp(record.prekey_public)) if record.prekey_public else 'não publicada'}",
+      f"Certificado          : {'emitido pela autoridade do servidor' if record.key_certificate else 'AUSENTE'}",
       f"Finalidade           : '{requester}' faz o acordo X3DH localmente; o servidor não vê o segredo",
   ])
 
@@ -311,4 +318,6 @@ def get_public_key(
       prekey_public=_b64(record.prekey_public) if record.prekey_public else None,
       prekey_id=record.prekey_id,
       prekey_signature=_b64(record.prekey_signature) if record.prekey_signature else None,
+      key_certificate=_b64(record.key_certificate) if record.key_certificate else None,
+      certified_at=record.certified_at,
   )

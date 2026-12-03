@@ -14,9 +14,8 @@ type SidebarProps = {
 
 const STATE_LABEL: Record<ContactState, string> = {
   novo: "Iniciar conversa",
-  "nao-verificado": "Chave fixada, não verificada",
-  verificado: "✅ Chave verificada",
-  alterado: "⚠️ A chave mudou",
+  certificado: "✅ Chaves certificadas",
+  invalido: "⛔ Certificado inválido",
 };
 
 export default function Sidebar({
@@ -121,7 +120,7 @@ export default function Sidebar({
                 key={contact}
                 className={`contact-item ${
                   !creatingGroup && selected === contact ? "contact-item--active" : ""
-                } ${state === "alterado" ? "contact-item--warning" : ""}`}
+                } ${state === "invalido" ? "contact-item--warning" : ""}`}
                 onClick={() => (creatingGroup ? togglePick(contact) : onSelect(contact))}
               >
                 {creatingGroup && (

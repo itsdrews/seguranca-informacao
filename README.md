@@ -127,6 +127,44 @@ Rodar sem TLS (por exemplo, para comparar numa captura do Wireshark):
 
 ---
 
+## Autenticidade das chaves: autoridade do servidor
+
+Ninguém precisa verificar chaves à mão. O servidor tem uma **autoridade** (um
+par de chaves ECDSA P-256 em `vorcar.io/app/server_authority.pem`, criado na
+primeira execução e não versionado) que **assina um certificado** sobre
+(usuário, chave ECDH, chave ECDSA) a cada cadastro e a cada troca de chaves.
+
+Cadeia de confiança:
+
+```
+CA do mkcert -> certificado TLS do servidor -> chave da autoridade (GET /authority)
+             -> certificado das chaves de cada usuário
+```
+
+- O cliente obtém a chave da autoridade por **HTTPS**, com o certificado TLS
+  verificado; por isso pode confiar nela.
+- As chaves de um contato só são usadas se vierem com certificado válido. Uma
+  **troca de chaves certificada é aceita automaticamente** (com o contato online,
+  pelo evento `KEY_ROTATED`; offline, ao receber a próxima mensagem).
+- Chaves **sem** certificado válido são recusadas e a conversa fica bloqueada:
+  isso detecta chaves trocadas direto no banco, certificados forjados por outra
+  autoridade e certificados copiados de outro usuário.
+- Cada cliente confere também o próprio certificado ao entrar (`[MEU CERTIFICADO]`).
+
+**Contrapartida (para o relatório):** o servidor passa a ser **confiável** para
+dizer quais são as chaves de cada usuário, como uma autoridade certificadora.
+Quem alterar o banco sem a chave da autoridade é detectado; um servidor
+comprometido, que tenha a chave da autoridade, consegue certificar chaves falsas.
+Por isso o `server_authority.pem` deve ser protegido como qualquer chave privada.
+
+Se o `server_authority.pem` for perdido ou trocado, os certificados antigos
+deixam de valer e o servidor avisa na inicialização (`[AUTORIDADE] ... NÃO
+conferem`). Ele **não** re-certifica sozinho, para não legitimar um banco
+adulterado. Se a troca foi intencional, reinicie uma vez com a variável
+`VORCAR_RECERTIFICAR=1`.
+
+---
+
 ## Tutorial de execução (passo a passo manual)
 
 Os passos abaixo fazem o mesmo que o `iniciar.ps1`, um de cada vez. Antes,
@@ -199,13 +237,10 @@ pré-chave assinada e mostra os comandos:
 ```
 /keys                  - Lista usuários e o estado das chaves
 /chat <u1> [u2 ...]    - Conversa privada ou em grupo
-/verificar <usuario>   - Mostra o número de segurança (comparar fora do sistema)
-/confirmar <usuario>   - Marca o contato como verificado
-/confiar <usuario>     - Aceita a NOVA chave de um contato (após confirmar)
 /rotacionar            - Troca as próprias chaves
 /prekey                - Publica uma nova pré-chave
 /historico [conversa]  - Mostra o histórico local (as últimas 10 aparecem ao abrir o /chat)
-/status                - Destinatários, pré-chaves e contatos
+/status                - Destinatários, pré-chaves e contatos certificados
 /ajuda                 - Exibe a ajuda
 /sair                  - Encerra o chat
 ```
@@ -217,7 +252,7 @@ grupo, `/chat bob carol`. Arquivos locais de cada usuário (não versionados):
 |---|---|
 | `alice_private.pem` / `alice_sign.pem` | chaves de identidade (ECDH) e de assinatura (ECDSA) |
 | `alice_prekeys.json` | as 3 pré-chaves mais recentes |
-| `alice_contatos.json` | chaves fixadas dos contatos e se foram verificadas |
+| `alice_contatos.json` | últimas chaves certificadas vistas de cada contato |
 | `alice_counters.json` | contadores anti-replay |
 | `alice_evidencias.jsonl` | mensagens recebidas com a assinatura do remetente |
 | `alice_historico.jsonl` | histórico das conversas (enviadas e recebidas) |
@@ -268,6 +303,7 @@ via Web Crypto API, de modo que clientes web e CLI conversam entre si.
 | `'node' não encontrado` usando o **fnm** | O script ativa o fnm sozinho (`fnm env`), mas precisa de uma versão padrão: `fnm list` e depois `fnm default <versão>` |
 | `mkcert -install` falha ou o navegador continua sem confiar no certificado | Rode o terminal **como administrador** e repita `mkcert -install` |
 | Servidor/Vite/CLI não encontram o certificado | Ele foi gerado fora do projeto: os arquivos precisam estar em `certs/` na **raiz do projeto** (rode o mkcert a partir dela) |
+| Servidor "congela": o log para de andar e o navegador mostra `ERR_TIMED_OUT` (ex.: no login) | Alguém clicou ou selecionou texto na janela do servidor, que entrou no modo **"Selecionar"** (aparece no título) e pausou o programa. Clique na janela e aperte **Esc**. As janelas abertas pelo `iniciar.ps1` já vêm com a "Edição Rápida" desligada; em terminais abertos à mão, desligue em Propriedades > Opções > "Modo de Edição Rápida" |
 | `Invoke-WebRequest`: "A conexão subjacente estava fechada: Erro inesperado em um envio" | Limitação do cliente HTTPS do Windows PowerShell 5.1 (.NET Framework), não do servidor. O `iniciar.ps1` já não usa o `Invoke-WebRequest`; para testar à mão, use o navegador ou `curl.exe https://127.0.0.1:8000/` |
 | `running scripts is disabled on this system` | Use o `iniciar.bat` ou `powershell -ExecutionPolicy Bypass -File .\iniciar.ps1` |
 
@@ -297,6 +333,7 @@ seguranca-informacao/
 │       ├── main.py            # App FastAPI, CORS, lifespan (checa Redis, migra o banco)
 │       ├── cli_chat.py        # Cliente de terminal
 │       ├── verificar_evidencia.py # Confere a autoria de mensagens recebidas
+│       ├── authority.py       # Autoridade que certifica as chaves dos usuários
 │       ├── database.py        # SQLite (chaves públicas)
 │       ├── redis_client.py    # Fila de mensagens offline
 │       ├── security_log.py    # Logs de eventos de segurança

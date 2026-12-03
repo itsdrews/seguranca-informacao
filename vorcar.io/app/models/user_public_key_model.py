@@ -14,6 +14,10 @@ class UserPublicKeyModel(Base):
   prekey_id = Column(Integer, nullable=True)
   prekey_signature = Column(LargeBinary, nullable=True)
 
+  # Certificado emitido pela autoridade do servidor sobre (user, IK, SK)
+  key_certificate = Column(LargeBinary, nullable=True)
+  certified_at = Column(Integer, nullable=True)
+
 
 class KeyHistoryModel(Base):
   """R2: trilha de auditoria de cadastros e trocas de chaves."""

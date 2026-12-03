@@ -10,7 +10,7 @@ campo pode "vazar" para o vizinho.
 
 Recomendações cobertas:
   R2 - assinaturas de cadastro, de troca de chaves e de pré-chave;
-  R3 - número de segurança;
+  autoridade do servidor - certificado das chaves de cada usuário;
   R4/R7 - dados do HMAC (direção, contador, chave efêmera, pré-chave);
   R5 - identificador do grupo;
   R6 - assinatura da mensagem em claro (não-repúdio);
@@ -34,7 +34,7 @@ PREKEY_LABEL = b"vorcar-prekey-v1"
 MAC_LABEL = b"vorcar-mac-v2"
 SIG_LABEL = b"vorcar-msg-sig-v2"
 KDF_LABEL = b"vorcar-e2e-v2"
-SAFETY_LABEL = b"vorcar-safety-v1"
+CERT_LABEL = b"vorcar-keycert-v1"
 
 # salt fixo e público do HKDF (R7): separa este protocolo de qualquer outro uso
 KDF_SALT = hashlib.sha256(KDF_LABEL).digest()
@@ -89,6 +89,18 @@ def rotation_message(user: str, new_ik_der: bytes, new_sk_der: bytes) -> bytes:
 def prekey_message(user: str, prekey_id: int, spk_der: bytes) -> bytes:
   """Assinada pela chave de assinatura do dono da pré-chave."""
   return field(PREKEY_LABEL) + text(user) + u64(prekey_id) + field(spk_der)
+
+
+# ---------------- Autoridade do servidor: certificado das chaves ----------------
+
+def key_certificate_message(user: str, ik_der: bytes, sk_der: bytes, issued_at: int) -> bytes:
+  """Assinada pela AUTORIDADE do servidor: "estas são as chaves de <user>".
+
+  Substitui a verificação manual (número de segurança): o cliente confia em
+  qualquer chave certificada pela autoridade, cuja chave pública ele obtém
+  por HTTPS com o certificado TLS verificado.
+  """
+  return field(CERT_LABEL) + text(user) + field(ik_der) + field(sk_der) + u64(issued_at)
 
 
 # ---------------- R7: derivação da chave de sessão (X3DH simplificado) ----------------
@@ -147,17 +159,3 @@ def content_signature_message(
       + text(timestamp) + text(body) + text(group)
       + text("\n".join(sorted(members or [])))
   )
-
-
-# ---------------- R3: número de segurança ----------------
-
-def safety_number(user_a: str, ik_a: bytes, sk_a: bytes,
-                  user_b: str, ik_b: bytes, sk_b: bytes) -> str:
-  """60 dígitos em 12 grupos de 5, iguais nos dois lados da conversa."""
-  parts = sorted([(user_a, ik_a, sk_a), (user_b, ik_b, sk_b)], key=lambda p: p[0])
-  data = field(SAFETY_LABEL)
-  for name, ik, sk in parts:
-    data += text(name) + field(ik) + field(sk)
-  number = int.from_bytes(hashlib.sha256(data).digest(), "big") % (10 ** 60)
-  digits = f"{number:060d}"
-  return " ".join(digits[i:i + 5] for i in range(0, 60, 5))

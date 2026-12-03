@@ -25,6 +25,8 @@ class PublicKeyBundle(BaseModel):
   prekey_public: str | None = None
   prekey_id: int | None = None
   prekey_signature: str | None = None
+  key_certificate: str | None = None
+  certified_at: int | None = None
 
 
 class SendMessagePayload(BaseModel):

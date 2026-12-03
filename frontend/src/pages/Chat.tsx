@@ -13,14 +13,12 @@ import {
   type GroupInfo,
 } from "../crypto/messageCrypto";
 import {
-  KeyChangedError,
-  confirmContact,
-  contactSafetyNumber,
+  UntrustedKeyError,
   contactState,
-  fetchBundle,
   loadContacts,
   onContactsChange,
-  trustContact,
+  refreshContact,
+  verifyOwnCertificate,
 } from "../crypto/contacts";
 import { groupId, sortedUnique } from "../crypto/protocol";
 import { loadHistory, saveHistory } from "../crypto/historyStore";
@@ -38,7 +36,7 @@ type IncomingMessage = {
 };
 
 function describeError(err: unknown, fallback: string): string {
-  if (err instanceof KeyChangedError) return err.message;
+  if (err instanceof UntrustedKeyError) return err.message;
   if (err instanceof Error && err.message) return err.message;
   return fallback;
 }
@@ -60,6 +58,13 @@ export default function Chat({ currentUser, onLogout }: ChatProps) {
   }, [onLogout]);
 
   useEffect(() => onContactsChange(() => setContactsVersion((v) => v + 1)), []);
+
+  // Confere (e registra no console) o certificado das minhas chaves
+  useEffect(() => {
+    verifyOwnCertificate(currentUser).catch((err) =>
+      console.warn("Não foi possível conferir o próprio certificado:", err)
+    );
+  }, [currentUser]);
 
   // Histórico local (o servidor não guarda nada legível): restaura ao entrar...
   const historyLoaded = useRef(false);
@@ -144,12 +149,12 @@ export default function Chat({ currentUser, onLogout }: ChatProps) {
             console.error("Erro ao atualizar contatos:", err);
           }
 
-          // R2/R3: um contato trocou as chaves -> confere com as fixadas
+          // Um contato trocou as chaves: aceita sozinho se a troca vier certificada
           const peer = data.user_id;
           if (data.type === "KEY_ROTATED" && peer && peer !== currentUser && loadContacts(currentUser)[peer]) {
             forgetSessions(currentUser, peer);
-            fetchBundle(currentUser, peer).catch((err) => {
-              if (active && err instanceof KeyChangedError) setError(err.message);
+            refreshContact(currentUser, peer).catch((err) => {
+              if (active && err instanceof UntrustedKeyError) setError(err.message);
             });
           }
           return;
@@ -220,7 +225,7 @@ export default function Chat({ currentUser, onLogout }: ChatProps) {
     conv.kind === "group" ? conv.members.filter((m) => m !== currentUser) : [conv.peer];
 
   const blockedPeers = conversation
-    ? peersOf(conversation).filter((p) => contactState(currentUser, p) === "alterado")
+    ? peersOf(conversation).filter((p) => contactState(currentUser, p) === "invalido")
     : [];
 
   async function handleSelect(id: string) {
@@ -250,7 +255,7 @@ export default function Chat({ currentUser, onLogout }: ChatProps) {
       return;
     }
     if (blockedPeers.length) {
-      setError(`Envio bloqueado: a chave de ${blockedPeers.join(", ")} mudou.`);
+      setError(`Envio bloqueado: as chaves de ${blockedPeers.join(", ")} não têm certificado válido.`);
       return;
     }
 
@@ -304,17 +309,6 @@ export default function Chat({ currentUser, onLogout }: ChatProps) {
         contactStateOf={(peer) => contactState(currentUser, peer)}
         blockedPeers={blockedPeers}
         onSendMessage={handleSendMessage}
-        getSafetyNumber={(peer) => contactSafetyNumber(currentUser, peer)}
-        onConfirmContact={(peer) => confirmContact(currentUser, peer)}
-        onTrustContact={async (peer) => {
-          try {
-            forgetSessions(currentUser, peer);
-            await trustContact(currentUser, peer);
-            setError(null);
-          } catch (err) {
-            setError(describeError(err, `Não foi possível confiar em ${peer}.`));
-          }
-        }}
       />
 
       {error && (

@@ -3,7 +3,10 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 import os
 
-from database import Base, engine
+import base64
+
+import authority
+from database import Base, SessionLocal, engine
 from fastapi import FastAPI, Request
 from sqlalchemy import inspect, text
 from fastapi.middleware.cors import CORSMiddleware
@@ -35,16 +38,24 @@ async def lifespan(app: FastAPI):
     # Cria tabelas no SQLite se necessário
     Base.metadata.create_all(bind=engine)
 
+    # Autoridade que certifica as chaves dos usuários (sem verificação manual)
+    authority.load_or_create()
+    _certify_existing_users()
+
     yield
 
     # Evento de Encerramento (Shutdown)
     print("🛑 Encerrando aplicação...")
 
 
-PREKEY_COLUMNS = {
+# Colunas opcionais acrescentadas depois do desafio-resposta: dá para
+# incluí-las sem perder os usuários cadastrados
+OPTIONAL_COLUMNS = {
     "prekey_public": "BLOB",
     "prekey_id": "INTEGER",
     "prekey_signature": "BLOB",
+    "key_certificate": "BLOB",
+    "certified_at": "INTEGER",
 }
 
 
@@ -64,16 +75,64 @@ def _backup_legacy_database() -> None:
         print("   └─ Novo banco criado: os usuários precisam se cadastrar novamente")
         return
 
-    # Colunas da pré-chave (R7) são opcionais: dá para acrescentar sem perder dados
-    missing = [c for c in PREKEY_COLUMNS if c not in columns]
+    missing = [c for c in OPTIONAL_COLUMNS if c not in columns]
     if missing:
         with engine.begin() as conn:
             for column in missing:
                 conn.execute(text(
-                    f"ALTER TABLE public_keys ADD COLUMN {column} {PREKEY_COLUMNS[column]}"
+                    f"ALTER TABLE public_keys ADD COLUMN {column} {OPTIONAL_COLUMNS[column]}"
                 ))
         print(f"🔧 [BANCO ATUALIZADO] colunas adicionadas: {', '.join(missing)}")
-        print("   └─ Cada usuário publica a sua pré-chave no próximo login")
+        print("   └─ Pré-chaves são publicadas no próximo login; certificados emitidos a seguir")
+
+
+def _certify_existing_users() -> None:
+    """Certificados na inicialização.
+
+    - Usuário sem certificado (cadastrado antes da autoridade existir): emite.
+    - Certificado que NÃO confere com a autoridade atual: só avisa. Re-certificar
+      sozinho "legitimaria" chaves trocadas direto no banco. Se a chave da
+      autoridade foi perdida de propósito, o administrador pode re-certificar
+      todos com VORCAR_RECERTIFICAR=1.
+    """
+    from crypto.protocol import ecdsa_verify, key_certificate_message
+    from models.user_public_key_model import UserPublicKeyModel
+
+    recertificar = os.environ.get("VORCAR_RECERTIFICAR") == "1"
+    db = SessionLocal()
+    try:
+        records = (
+            db.query(UserPublicKeyModel)
+            .filter(UserPublicKeyModel.sign_public_key.isnot(None))
+            .all()
+        )
+        emitidos, invalidos = [], []
+        for record in records:
+            valido = record.key_certificate is not None and ecdsa_verify(
+                authority.public_der(),
+                key_certificate_message(record.user_id, record.public_key,
+                                        record.sign_public_key, record.certified_at or 0),
+                record.key_certificate,
+            )
+            if record.key_certificate is None or (not valido and recertificar):
+                record.key_certificate, record.certified_at = authority.issue(
+                    record.user_id, record.public_key, record.sign_public_key
+                )
+                emitidos.append(record.user_id)
+            elif not valido:
+                invalidos.append(record.user_id)
+        if emitidos:
+            db.commit()
+            print(f"🏛️  [AUTORIDADE] certificados emitidos para {len(emitidos)} usuário(s): "
+                  f"{', '.join(emitidos)}")
+        if invalidos:
+            print(f"⚠️  [AUTORIDADE] {len(invalidos)} certificado(s) NÃO conferem com a "
+                  f"autoridade atual: {', '.join(invalidos)}")
+            print("   ├─ Os clientes vão recusar essas chaves (banco adulterado ou a chave")
+            print("   │  server_authority.pem foi trocada/perdida)")
+            print("   └─ Se a troca da autoridade foi intencional: reinicie com VORCAR_RECERTIFICAR=1")
+    finally:
+        db.close()
 
 
 app = FastAPI(
@@ -101,6 +160,19 @@ app.include_router(auth_router)
 app.include_router(keys_router)
 app.include_router(messages_router)
 app.include_router(websockets_router)
+
+
+@app.get("/authority")
+def get_authority():
+    """Chave pública da autoridade que certifica as chaves dos usuários.
+
+    O cliente confia nela porque a obtém por HTTPS, com o certificado TLS do
+    servidor verificado (CA do mkcert).
+    """
+    return {
+        "public_key": base64.b64encode(authority.public_der()).decode("ascii"),
+        "fingerprint": authority.fingerprint(),
+    }
 
 
 @app.get("/")

@@ -13,9 +13,6 @@ type ChatWindowProps = {
   contactStateOf: (peer: string) => ContactState;
   blockedPeers: string[];
   onSendMessage: (text: string) => void;
-  getSafetyNumber: (peer: string) => Promise<string>;
-  onConfirmContact: (peer: string) => void;
-  onTrustContact: (peer: string) => Promise<void>;
 };
 
 export default function ChatWindow({
@@ -25,13 +22,8 @@ export default function ChatWindow({
   contactStateOf,
   blockedPeers,
   onSendMessage,
-  getSafetyNumber,
-  onConfirmContact,
-  onTrustContact,
 }: ChatWindowProps) {
   const [inputMessage, setInputMessage] = useState("");
-  // Painel do número de segurança; vale só para a conversa em que foi aberto
-  const [safety, setSafety] = useState<{ conversationId: string; peer: string; number: string } | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   // Rola automaticamente até a mensagem mais recente
@@ -45,14 +37,6 @@ export default function ChatWindow({
     if (!text || !conversation || blockedPeers.length) return;
     onSendMessage(text);
     setInputMessage("");
-  }
-
-  async function showSafetyNumber(conversationId: string, peer: string) {
-    try {
-      setSafety({ conversationId, peer, number: await getSafetyNumber(peer) });
-    } catch (err) {
-      setSafety({ conversationId, peer, number: err instanceof Error ? err.message : "Indisponível." });
-    }
   }
 
   if (!conversation) {
@@ -84,63 +68,24 @@ export default function ChatWindow({
             <span>
               {isGroup
                 ? `Grupo ${conversation.id} · membros autenticados dentro da cifra`
-                : directState === "verificado"
-                  ? "✅ Chave verificada"
-                  : directState === "alterado"
-                    ? "⚠️ A chave deste contato mudou"
-                    : "Chave fixada, não verificada"}
+                : directState === "invalido"
+                  ? "⛔ Chaves sem certificado válido"
+                  : "✅ Chaves certificadas pela autoridade do servidor"}
             </span>
           </div>
         </div>
 
-        <div className="chat-security">
-          {peers.map((peer) => (
-            <button key={peer} className="verify-button" onClick={() => showSafetyNumber(conversation.id, peer)}>
-              Verificar{isGroup ? ` ${peer}` : ""}
-            </button>
-          ))}
-        </div>
       </header>
 
-      {/* R3: contato com chave alterada fica bloqueado */}
+      {/* Chaves sem certificado válido da autoridade: conversa bloqueada */}
       {blockedPeers.map((peer) => (
         <div key={peer} className="key-alert">
           <span>
-            ⚠️ A chave de <strong>{peer}</strong> mudou desde a última conversa. Envio e
-            recebimento estão bloqueados. Confirme com {peer} por outro canal antes de confiar.
+            ⛔ As chaves de <strong>{peer}</strong> não têm certificado válido da autoridade do
+            servidor (banco adulterado ou servidor impostor). Envio e recebimento estão bloqueados.
           </span>
-          <button onClick={() => onTrustContact(peer)}>Confiar na nova chave</button>
         </div>
       ))}
-
-      {/* R3: número de segurança */}
-      {safety && safety.conversationId === conversation.id && (
-        <div className="safety-panel">
-          <div>
-            <strong>Número de segurança com {safety.peer}</strong>
-            <code>{safety.number}</code>
-            <span>
-              Compare com o número que {safety.peer} vê. Se for igual nos dois lados, ninguém
-              trocou as chaves no caminho.
-            </span>
-          </div>
-          <div className="safety-actions">
-            {contactStateOf(safety.peer) === "nao-verificado" && (
-              <button
-                onClick={() => {
-                  onConfirmContact(safety.peer);
-                  setSafety(null);
-                }}
-              >
-                Marcar como verificado
-              </button>
-            )}
-            <button className="secondary" onClick={() => setSafety(null)}>
-              Fechar
-            </button>
-          </div>
-        </div>
-      )}
 
       {/* Área das mensagens */}
       <div className="chat-messages">
@@ -171,7 +116,7 @@ export default function ChatWindow({
       <form className="chat-input-area" onSubmit={handleSubmit}>
         <input
           type="text"
-          placeholder={blockedPeers.length ? "Envio bloqueado: chave alterada" : "Digite sua mensagem..."}
+          placeholder={blockedPeers.length ? "Envio bloqueado: certificado inválido" : "Digite sua mensagem..."}
           value={inputMessage}
           onChange={(event) => setInputMessage(event.target.value)}
           maxLength={2000}

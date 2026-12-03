@@ -50,10 +50,26 @@ function Falha([string]$texto) {
   exit 1
 }
 
-# Abre um comando numa nova janela do PowerShell, com título
+# Desliga a "Edição Rápida" (QuickEdit) do console. Com ela ligada, um clique ou uma
+# seleção de texto na janela coloca o console em modo "Selecionar" e PAUSA o programa
+# na próxima escrita na tela: o servidor congela e as requisições dão ERR_TIMED_OUT.
+$DesligarQuickEdit = @'
+Add-Type -Namespace Win32 -Name ConsoleMode -MemberDefinition '[DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int h); [DllImport("kernel32.dll")] public static extern bool GetConsoleMode(IntPtr h, out uint m); [DllImport("kernel32.dll")] public static extern bool SetConsoleMode(IntPtr h, uint m);'
+$entrada = [Win32.ConsoleMode]::GetStdHandle(-10)
+[uint32]$modo = 0
+if ([Win32.ConsoleMode]::GetConsoleMode($entrada, [ref]$modo)) {
+  # 0x40 = ENABLE_QUICK_EDIT_MODE (desliga); 0x80 = ENABLE_EXTENDED_FLAGS (obrigatório)
+  [void][Win32.ConsoleMode]::SetConsoleMode($entrada, [uint32](($modo -band (-bnot 0x40)) -bor 0x80))
+}
+'@
+
+# Abre um comando numa nova janela do PowerShell, com título e sem QuickEdit.
+# -EncodedCommand evita qualquer problema de aspas com caminhos com espaço/acento.
 function Nova-Janela([string]$titulo, [string]$pasta, [string]$comando) {
-  $script = "`$Host.UI.RawUI.WindowTitle = '$titulo'; $comando"
-  Start-Process powershell -WorkingDirectory $pasta -ArgumentList "-NoExit", "-NoProfile", "-Command", $script | Out-Null
+  $script = $DesligarQuickEdit + "`n`$Host.UI.RawUI.WindowTitle = '$titulo'`n" + $comando
+  $codificado = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
+  Start-Process powershell -WorkingDirectory $pasta `
+    -ArgumentList "-NoExit", "-NoProfile", "-EncodedCommand", $codificado | Out-Null
 }
 
 # ---------------------------------------------------------------- ferramentas
