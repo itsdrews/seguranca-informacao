@@ -1,11 +1,10 @@
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from redis_client import pop_offline_messages, push_offline_message
-from history_store import save_message, get_history
 from routers.auth_router import user_from_token
 from security_log import log_denied
 
@@ -92,11 +91,9 @@ async def websocket_endpoint(websocket: WebSocket):
 
     manager.register(user_id, websocket)
 
-    # Envia o histórico temporário ao usuário
-    await websocket.send_json({
-        "type": "CHAT_HISTORY",
-        "messages": get_history(user_id),
-    })
+    # O servidor não guarda histórico: cada cliente mantém o seu, cifrado,
+    # no próprio dispositivo. Só a fila off-line (Redis) retém mensagens,
+    # e apenas até a entrega.
 
     now = datetime.now().strftime("%H:%M:%S")
     print("\n" + "=" * 60)
@@ -155,11 +152,12 @@ async def websocket_endpoint(websocket: WebSocket):
             )
 
             # NOVO: Armazena a mensagem no histórico temporário
-            msg_data = save_message({
+            msg_data = {
                 "sender_id": user_id,
                 "recipient_id": recipient_id,
                 "encrypted_content": encrypted_content,
-            })
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
 
             # Encaminha a mensagem para o destinatário
             delivered = await manager.send_personal_message(

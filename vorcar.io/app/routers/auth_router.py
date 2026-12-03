@@ -11,7 +11,6 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
 from database import get_db
-from history_store import clear_user_history
 from models.user_public_key_model import UserPublicKeyModel
 from redis_client import clear_offline_messages, redis_client
 from schemas import ChallengeRequest, ChallengeResponse, TokenResponse, VerifyRequest
@@ -144,6 +143,5 @@ def logout(
     user_id: str = Depends(get_current_user),
 ):
     redis_client.delete(f"auth:session:{credentials.credentials}")   # revoga o token
-    clear_user_history(user_id)
     clear_offline_messages(user_id)
-    return {"status": "success", "message": "Sessão encerrada; histórico e pendências apagados."}
+    return {"status": "success", "message": "Sessão encerrada; pendências apagadas."}

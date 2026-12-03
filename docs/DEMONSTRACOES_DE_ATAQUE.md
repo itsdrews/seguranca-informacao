@@ -1,171 +1,272 @@
-# Guia de Implementação — Demonstrações de Ataque
+# Demonstrações de Ataque
 
 > Documento de apoio ao relatório da disciplina de Segurança da Informação.
-> Descreve **como construir** a demonstração de ataque contra o próprio
-> sistema de chat (Blowfish + ECDH + HMAC). Os scripts não estão prontos aqui —
-> este guia dá o conceito, os pontos exatos do código onde cada ataque se
-> encaixa, o esqueleto da lógica e o que capturar para o relatório.
+> Mostra o mesmo ataque em dois momentos: contra a versão **vulnerável** (o
+> ataque funciona) e contra a versão **atual** (cada passo é barrado e se vê
+> qual defesa o barrou). Fecha com o limite do modelo e com os ataques à
+> disponibilidade, que ficam só documentados.
 
 ## Sumário
 
-1. [Entendendo o alvo](#0-entendendo-o-alvo)
-2. [Ataque 1 — Man-in-the-Middle na troca de chaves](#ataque-1--man-in-the-middle-na-troca-de-chaves)
+1. [O alvo: como uma mensagem é protegida hoje](#1-o-alvo-como-uma-mensagem-é-protegida-hoje)
+2. [Ataque 1: Man-in-the-Middle na troca de chaves](#2-ataque-1-man-in-the-middle-na-troca-de-chaves)
+3. [Demais ataques testados](#3-demais-ataques-testados)
+4. [Limites do modelo](#4-limites-do-modelo)
+5. [Ataques à disponibilidade (só documentados)](#5-ataques-à-disponibilidade-só-documentados)
+6. [Como rodar e o que capturar](#6-como-rodar-e-o-que-capturar)
 
 ---
 
-## 0. Entendendo o alvo
+## 1. O alvo: como uma mensagem é protegida hoje
 
-Antes de atacar, vale fixar como o pipeline funciona hoje, porque cada ataque
-explora uma camada diferente dele.
-
-Fluxo de uma mensagem de `alice` para `bob` (vale para o CLI e para o frontend):
+Fluxo de uma mensagem de `alice` para `bob` no protocolo v2 (CLI e navegador
+seguem exatamente o mesmo formato):
 
 ```
-1. Cada usuário gera um par ECDH P-256 (identidade de longo prazo).
-   - Python: ECC.generate(curve="p256")  -> cli_chat.py:37 (_load_or_create_identity_key)
-   - Web:    crypto.subtle.generateKey    -> frontend/src/crypto/ecdh.ts
+1. Cada usuário tem dois pares P-256 de longo prazo:
+   IK (ECDH, identidade) e SK (ECDSA, assinatura).
 
-2. Cada usuário DEPOSITA a chave pública no servidor, SEM autenticação:
-   POST /keys/{user_id}  -> vorcar.io/app/routers/keys_router.py:28
+2. Cadastro: POST /keys/{user} com IK, SK e uma assinatura de cadastro feita
+   com a SK (prova de posse). O servidor emite um CERTIFICADO assinado pela
+   autoridade do servidor sobre (nome, IK, SK).
 
-3. Para falar com bob, alice BUSCA a chave pública de bob:
-   GET /keys/{bob}       -> keys_router.py:70
-   - cliente: fetch_peer_key() em cli_chat.py:67
+3. Login por desafio-resposta: o servidor manda um nonce de 32 bytes; o cliente
+   assina com a SK; o servidor devolve um token de sessão (1 h).
 
-4. ECDH(priv_alice, pub_bob) = segredo compartilhado
-   -> init_session_for() em cli_chat.py:77
+4. A cada login o cliente publica uma PRÉ-CHAVE (SPK) assinada com a SK.
 
-5. HKDF-SHA256(segredo) -> (cipher_key 16B, mac_key 16B)
-   -> crypto/kdf.py (KeyDerivator.derive)
+5. Para falar com bob, alice busca o pacote de chaves de bob e confere:
+   - o certificado da autoridade sobre (bob, IK, SK);
+   - a assinatura da pré-chave com a SK certificada.
+   Qualquer falha -> chaves RECUSADAS.
 
-6. Blowfish-CBC(cipher_key) cifra {text, timestamp}; gera (iv, ciphertext)
-   -> crypto/blowfish.py (BlowfishCipher.encrypt)
+6. X3DH simplificado com uma chave efêmera (EK) por sessão:
+   DH1 = ECDH(IK_alice, SPK_bob)  DH2 = ECDH(EK_alice, IK_bob)
+   DH3 = ECDH(EK_alice, SPK_bob)
+   HKDF-SHA256(DH1||DH2||DH3) -> K_cifra (16 B) + K_mac (16 B)
 
-7. HMAC-SHA256(mac_key) sobre (iv + ciphertext) -> tag
-   -> crypto/hmac.py (MessageAuthenticator.sign)
+7. Conteúdo {texto, horário, id, grupo, assinatura ECDSA do remetente}
+   cifrado com Blowfish-CBC (K_cifra).
 
-8. Pacote base64({iv, ciphertext, tag}) vai pelo WebSocket.
-   -> encrypt_for() em cli_chat.py:93 / decrypt_from() em cli_chat.py:116
+8. HMAC-SHA256 (K_mac) sobre rótulo|remetente|destinatário|contador|EK|spk_id|IV|cifra
+   (cifrar-depois-autenticar).
+
+9. Tudo trafega por HTTPS/WSS com o certificado do mkcert.
 ```
+
+Onde está no código:
+
+| Etapa | Servidor (`vorcar.io/app`) | CLI (`cli_chat.py`) | Navegador (`frontend/src/crypto`) |
+|---|---|---|---|
+| Formato do protocolo | `crypto/protocol.py` | `crypto/protocol.py` | `protocol.ts` |
+| Cadastro e certificado | `routers/keys_router.py`, `authority.py` | `deposit_public_key` | `identity.ts` |
+| Desafio-resposta | `routers/auth_router.py` | `login` | `identity.ts` (`authenticate`) |
+| Conferência das chaves | — | `fetch_bundle`, `_check_certificate` | `contacts.ts` |
+| Sessão, cifra e HMAC | — | `ensure_send_session`, `encrypt_for`, `decrypt_from` | `messageCrypto.ts` |
 
 ---
 
-## Ataque 1 — Man-in-the-Middle na troca de chaves
+## 2. Ataque 1: Man-in-the-Middle na troca de chaves
 
-### Objetivo da demonstração
+### Objetivo
 
-Provar, com código rodando de verdade, que Sauron consegue se intercalar entre
-Gandalf e Elrond, **ler** todas as mensagens em claro e **repassá-las** sem que
-nenhum dos dois perceba — tudo porque o servidor não autentica a chave pública.
-É o gancho perfeito para a seção de "trabalhos futuros" (autenticar a pré-chave).
-
-### Por que funciona
-
-Em `GET /keys/{user_id}` (`keys_router.py:70`) o servidor devolve a chave que
-estiver no banco, sem nenhuma assinatura ou prova de posse. E em
-`POST /keys/{user_id}` (`keys_router.py:28`) qualquer um grava qualquer chave sob
-qualquer nome. Gandalf confia cegamente na chave que recebe (`fetch_peer_key`,
-`cli_chat.py:67`). Se Sauron conseguir que Gandalf receba **a chave dela** no
-lugar da de Elrond, o ECDH de Gandalf fecha um segredo com Sauron, não com Elrond.
-
-O núcleo do ataque é a **dupla sessão** de Sauron:
+Sauron quer se colocar entre Gandalf e Elrond, **ler** as mensagens em claro e
+**repassá-las** sem que nenhum dos dois perceba. A ideia é fazer Gandalf receber
+a chave de Sauron no lugar da de Elrond: o ECDH de Gandalf fecha então um
+segredo com Sauron.
 
 ```
 Gandalf  --ECDH-->  Sauron  --ECDH-->  Elrond
-         (chave M)           (chave M)
+   S1 = sessão Gandalf<->Sauron     S2 = sessão Sauron<->Elrond
 
-- Gandalf pensa que a chave pública "de Elrond" é a de Sauron.
-- Elrond pensa que a chave pública "de Gandalf" é a de Sauron.
-- Sauron mantém DUAS sessões:
-    S1 = HKDF(ECDH(priv_M, pub_Gandalf))   <- fala com Gandalf
-    S2 = HKDF(ECDH(priv_M, pub_Elrond))    <- fala com Elrond
-- Mensagem chega cifrada com S1 -> Sauron decifra, lê,
-  recifra com S2 -> repassa. Ninguém nota.
+Mensagem cifrada com S1 -> Sauron decifra, lê, recifra com S2 -> repassa.
 ```
 
-### Duas formas de montar (escolha uma, ou mostre as duas)
+Há duas formas de montar o ataque:
 
-**Forma A — Envenenamento de diretório (mais simples, recomendada para começar).**
-Explora diretamente a falta de autenticação no `POST`. Sauron simplesmente
-sobrescreve a chave de Elrond no servidor pela dela **antes** de Gandalf buscar.
+- **Forma A, envenenar o diretório de chaves:** Sauron sobrescreve no servidor
+  as chaves de Elrond (e as de Gandalf, para o repasse) pelas dele.
+- **Forma B, servidor impostor:** um proxy entre o cliente e o servidor reescreve
+  a resposta de `GET /keys/elrond`.
 
-Esqueleto da lógica (não é o script final, é o roteiro):
+### 2.1 Antes: versão vulnerável (`attacks/mitm_demo.py`)
 
-```
-# "sauron" tem o próprio par ECDH (priv_M, pub_M).
-1. Sauron gera/pega seu par ECDH (igual ao cliente faz em cli_chat.py:37).
-2. Sauron faz POST /keys/elrond com pub_M  (sobrescreve a chave real de Elrond).
-   -> usa o MESMO endpoint que o cliente legítimo usa em deposit_public_key(), cli_chat.py:48
-3. Agora Gandalf faz /chat elrond: fetch_peer_key("elrond") devolve pub_M.
-   Gandalf deriva S1 = HKDF(ECDH(priv_Gandalf, pub_M)).  <- igual S1 de Sauron.
-4. Gandalf envia a mensagem cifrada com S1.
-5. Sauron (conectada ao WS como "elrond", ou lendo a fila) decifra com S1.
-```
+Até o commit `fa0a2a5`, `POST /keys/{nome}` gravava qualquer chave sob qualquer
+nome, e `GET /keys/{nome}` devolvia a chave sem assinatura nem certificado. Não
+havia TLS. O cliente confiava na chave que recebesse.
 
-Limitação honesta da Forma A: para repassar a Elrond **sem ele notar**, Sauron
-precisaria também ter feito Elrond receber `pub_M` no lugar de `pub_Gandalf`. Então,
-para o repasse transparente, Sauron sobrescreve **as duas** chaves (`elrond` e
-`gandalf`) por `pub_M`. Deixe isso explícito no relatório.
-
-**Forma B — Proxy HTTP interceptador (mais fiel ao "man-in-the-middle" clássico).**
-Sauron sobe um pequeno servidor que fica **entre** o cliente e o backend real.
-Gandalf aponta para o proxy (trocando `HTTP_URL` em `cli_chat.py:15`, ou via
-`hosts`/porta). O proxy repassa tudo para o backend verdadeiro, **exceto** o
-`GET /keys/elrond`, cuja resposta ele reescreve trocando `public_key` por `pub_M`.
-
-Esqueleto:
+Resultado da execução:
 
 ```
-Proxy (FastAPI ou http.server) escutando em :9000, backend real em :8000.
-
-- Qualquer rota != GET /keys/elrond  -> encaminha para :8000 e devolve igual.
-- GET /keys/elrond                   -> busca no backend, mas ANTES de devolver
-                                        substitui o campo public_key por base64(pub_M_DER).
-- (opcional) intercepta o tráfego WS para fazer o repasse decifra->recifra.
+[4] Prova de que Gandalf fechou sessão com SAURON, não com Elrond:
+    cipher_key do Gandalf : b12b73eb97b692a1856f487f...
+    cipher_key do Sauron  : b12b73eb97b692a1856f487f...
+    --> iguais? True
+[6] SAURON decifrou e leu: "Elrond, o exercito parte ao amanhecer pelo portao norte."
+[7] Elrond recebeu normalmente (HMAC valido!): "Elrond, o exercito parte ..."
 ```
 
-A Forma B é visualmente mais convincente ("o servidor estava intacto, a chave
-foi trocada no caminho"), mas dá mais trabalho por causa do WebSocket. Sugestão:
-**use a Forma A para o relatório** e cite a Forma B como variação.
+**Lição para o relatório:** o HMAC validou nos dois trechos porque Sauron tinha
+a `K_mac` legítima de cada sessão. O HMAC garante integridade **desde que** o
+segredo compartilhado seja autêntico; ele não autentica a chave pública. Faltava
+autenticar as chaves.
 
-### Peças de código que você vai reutilizar
+### 2.2 Depois: versão atual (`attacks/mitm_bloqueado.py`)
 
-Tudo já existe no projeto — Sauron é basicamente um `ChatClient` com superpoderes:
+O script repete cada tentativa de Sauron contra o sistema de hoje. Para simular
+um servidor comprometido, ele edita o `app.db` diretamente e restaura tudo ao
+final de cada cenário.
 
-- Gerar par e exportar DER/base64: ver `deposit_public_key()` em `cli_chat.py:48`.
-- Derivar sessão a partir de uma chave peer: `init_session_for()` em `cli_chat.py:77`
-  (é aqui que mora o `ECDH + HKDF`).
-- Decifrar/recifrar: `decrypt_from()` e `encrypt_for()`, `cli_chat.py:116` e `:93`.
+| # | Tentativa de Sauron | Resultado | Defesa que barrou |
+|---|---|---|---|
+| 1a | `POST /keys/elrond` sem token | 🛡️ HTTP 409 | Nome já cadastrado; trocar exige o token do dono |
+| 1b | `POST /keys/elrond` com o token **dele** | 🛡️ HTTP 403 | O token precisa ser do dono, com assinatura da chave antiga (R2) |
+| 1c | Publicar uma pré-chave para Elrond | 🛡️ HTTP 403 | Só o dono publica a própria pré-chave |
+| 2a | Trocar as chaves de Elrond direto no banco | 🛡️ `⛔ [CERTIFICADO INVÁLIDO]` | O certificado não confere com as chaves novas |
+| 2b | ... e forjar o certificado com outra autoridade | 🛡️ `⛔ [CERTIFICADO INVÁLIDO]` | O cliente só aceita a chave da autoridade obtida por HTTPS |
+| 2c | Copiar chaves + certificado **válido** da conta de Sauron | 🛡️ `⛔ [CERTIFICADO INVÁLIDO]` | O certificado amarra o **nome** às chaves |
+| 2d | Trocar só a pré-chave de Elrond pela dele | 🛡️ `⛔ [PRÉ-CHAVE INVÁLIDA]` | A pré-chave precisa da assinatura da SK certificada (R7) |
+| 3 | Servidor impostor com outro certificado TLS (Forma B) | 🛡️ TLS recusado | O cliente só confia na CA do mkcert |
+| 4 | Certificar as chaves dele com a **chave da autoridade roubada** | ⚠️ **funciona** | Limite do modelo (seção 4) |
 
-Para as duas sessões de Sauron, basta manter dois dicionários de sessão (ou
-instanciar a derivação duas vezes com `KeyDerivator.derive`).
+Saída real da execução:
 
-### O que capturar para o relatório
+```
+1) Pela API: Sauron tenta trocar as chaves de Elrond no servidor
+   POST /keys/elrond sem token                                🛡️  BLOQUEADO  (HTTP 409)
+   POST /keys/elrond com o token do Sauron                    🛡️  BLOQUEADO  (HTTP 403)
+   POST /keys/elrond/prekey com o token do Sauron             🛡️  BLOQUEADO  (HTTP 403)
+2) Servidor/banco comprometido: Sauron edita o app.db direto
+   Chaves do Sauron no lugar das de Elrond                    🛡️  BLOQUEADO  (CERTIFICADO INVÁLIDO no cliente de Gandalf)
+   ... + certificado assinado por OUTRA autoridade            🛡️  BLOQUEADO  (CERTIFICADO INVÁLIDO no cliente de Gandalf)
+   Chaves + certificado VÁLIDO do Sauron copiados             🛡️  BLOQUEADO  (CERTIFICADO INVÁLIDO no cliente de Gandalf; o certificado amarra o NOME)
+   Só a pré-chave de Elrond trocada pela do Sauron            🛡️  BLOQUEADO  (PRÉ-CHAVE INVÁLIDA)
+3) Servidor impostor (Forma B): proxy no meio do caminho
+   Cliente fala com um servidor de certificado autoassinado   🛡️  BLOQUEADO  (TLS recusado: certificado fora da CA do mkcert)
+4) LIMITE DO MODELO: Sauron rouba a chave da autoridade
+   Chaves do Sauron certificadas com a chave ROUBADA          ⚠️  FUNCIONOU  (Gandalf aceitou as chaves)
+   Gandalf cifrou para "elrond"  : "Elrond, o exercito parte ao amanhecer pelo portao norte."
+   Sauron decifrou               : "Elrond, o exercito parte ao amanhecer pelo portao norte."
+```
 
-1. Print do segredo/`cipher_key` que **Gandalf** derivou e do que **Sauron**
-   derivou lado a lado — devem ser **idênticos** (prova que a sessão é com Sauron).
-2. A mensagem em claro aparecendo no terminal de Sauron.
-3. (Se fizer o repasse) a mesma mensagem chegando normalmente em Elrond, com a
-   tag HMAC válida — mostrando que o HMAC **não protege** contra MITM, porque
-   Sauron tem a `mac_key` legítima de cada trecho.
-4. Conclusão: o HMAC garante integridade **dado** um segredo compartilhado
-   autêntico; ele não resolve a ausência de autenticação da chave. Daí a melhoria
-   futura: assinar a pré-chave (ex.: identidade assinada, TOFU, ou certificado).
+No servidor, as tentativas 1a–1c aparecem como blocos `⛔ CADASTRO DE CHAVES
+RECUSADO`, `⛔ TROCA DE CHAVE RECUSADA` e `⛔ PRÉ-CHAVE RECUSADA`, com o motivo.
+
+### Por que a cadeia de confiança fecha
+
+```
+CA do mkcert (instalada na máquina)
+   └─ certificado TLS do servidor          -> o cliente sabe que fala com o servidor certo
+        └─ chave da autoridade (GET /authority, por HTTPS)
+             └─ certificado de (nome, IK, SK) de cada usuário
+                  └─ pré-chave assinada com a SK   -> X3DH com as chaves certas
+```
+
+Quebrar qualquer elo exige uma chave privada que Sauron não tem: a da CA, a do
+TLS, a da autoridade ou a SK de Elrond.
 
 ---
 
+## 3. Demais ataques testados
+
+Todos foram executados contra a versão atual (CLI e navegador) e estão
+**bloqueados**. O log citado é o que aparece no cliente vítima (`⛔`) ou no
+servidor.
+
+| Ataque | Como foi feito | Resultado / log | Pilar |
+|---|---|---|---|
+| Entrar como outro usuário sem a chave privada | Pedir desafio como `bob` e assinar com outra chave | `⛔ AUTENTICAÇÃO FALHOU` (servidor) | Autenticação |
+| Reusar um desafio já respondido | Reenviar a mesma resposta | Recusado: nonce de uso único (GETDEL) e validade de 60 s | Autenticação |
+| Assinatura de outro contexto | Usar uma assinatura de cadastro como resposta ao desafio | Recusado: separação de contexto (`vorcar-auth-v1`) | Autenticação |
+| Conectar ao WebSocket sem token / com token vencido | Abrir `/ws` e mandar `AUTH` inválido | Fechado com código 4401 | Autenticação |
+| Adulterar a cifra (bit-flip) | Trocar 1 bit do texto cifrado | `⛔ [AUTENTICAÇÃO FALHOU]`: HMAC não confere, nada é decifrado | Integridade |
+| Alterar o contador | Mudar `ctr` no pacote | `⛔ [AUTENTICAÇÃO FALHOU]`: o contador está no HMAC | Integridade |
+| Replay | Reenviar um pacote já entregue | `⛔ [REPLAY REJEITADO]` | Integridade |
+| Reflexão | Devolver ao remetente o pacote que ele mandou | `⛔ [AUTENTICAÇÃO FALHOU]`: a direção está no HMAC | Integridade |
+| Grupo forjado | Pacote com lista de membros que não bate com o id | `⛔ [GRUPO INVÁLIDO]` | Integridade |
+| Mensagem forjada pelo destinatário | Bob cria uma "mensagem de Alice" com a chave de sessão | `⛔ [ASSINATURA INVÁLIDA]`: falta a assinatura ECDSA de Alice | Autenticação / não-repúdio |
+| Evidência adulterada | Editar `bob_evidencias.jsonl` | `verificar_evidencia.py` marca ❌ | Não-repúdio |
+| Pré-chave antiga (após 3 logins do destinatário) | Mensagem cifrada com pré-chave descartada | `⛔ [PRÉ-CHAVE INDISPONÍVEL]` (sigilo futuro) | Confidencialidade |
+| Espionar a rede | Capturar o tráfego entre cliente e servidor | Só bytes cifrados pelo TLS; o token não aparece | Confidencialidade |
+
+**Experimento sugerido (maleabilidade do CBC):** desligar a verificação do HMAC
+numa cópia do cliente e inverter bits do IV para transformar `"R$100"` em
+`"R$900"` sem conhecer a chave. Mostra por que o HMAC é verificado **antes** de
+decifrar.
+
+---
+
+## 4. Limites do modelo
+
+Documentar o que **não** está coberto é tão importante quanto as defesas.
+
+| Limite | Consequência | Mitigação possível |
+|---|---|---|
+| **A autoridade do servidor é confiável** (cenário 4 acima) | Quem tiver o `server_authority.pem` certifica chaves falsas e faz o MITM sem ser detectado | Guardar a chave da autoridade fora do servidor web (HSM ou máquina separada); transparência de chaves (log público e auditável dos certificados); verificação manual opcional, como camada extra |
+| Token de sessão do tipo *bearer* (1 h) | Quem roubar o token age como o usuário até ele expirar (mas não decifra mensagens) | Validade menor; amarrar o token à conexão TLS |
+| Identidade presa ao dispositivo | Perder as chaves é perder o nome | Processo de recuperação (por exemplo, chave de recuperação impressa) |
+| Sem *ratchet* por mensagem | Uma `K_cifra` vazada expõe a sessão inteira | Double Ratchet (como o Signal) |
+| Blowfish (bloco de 64 bits) | Limite de volume por chave (Sweet32) | Exigência do trabalho; AES-GCM em produção |
+| Metadados no servidor | Ele vê quem manda para quem e quando, no momento do envio | Inerente a um servidor de entrega; o histórico **não** fica mais guardado no servidor |
+
+---
+
+## 5. Ataques à disponibilidade (só documentados)
+
+Por decisão do grupo, a disponibilidade não será implementada; os pontos abaixo
+entram no relatório como análise.
+
+| Ataque / falha | Situação | O que seria preciso |
+|---|---|---|
+| Ocupar o nome de outro usuário, ler a fila ou deslogá-lo | ✅ resolvido pela autenticação | — |
+| Mensagens para quem está off-line | ✅ fila no Redis, entregue no próximo login | — |
+| Inundar `/auth/challenge` ou o WebSocket | ❌ sem limite de taxa | Limite por IP e por usuário (ex.: no Redis) |
+| Encher a fila off-line de alguém | ❌ fila sem teto nem expiração | Tamanho máximo por mensagem e por fila; expiração (TTL) |
+| JSON inválido no WebSocket | ❌ derruba a conexão do próprio remetente (`json.loads` sem tratamento no `websockets_router.py`) | Validar e descartar o quadro inválido |
+| Redis ou servidor fora do ar | ❌ pontos únicos de falha; sem backup | Réplicas, monitoramento, backup do `app.db` |
+| Sigilo futuro × disponibilidade | ⚠️ mensagem esperando na fila enquanto o destinatário faz 3 logins se perde | Guardar mais pré-chaves ou pré-chaves de uso único |
+| Caso real: console do Windows congelando o servidor | ⚠️ ao selecionar texto na janela, o processo pausa | Rodar como serviço; o `iniciar.ps1` já desliga a Edição Rápida |
+
+---
+
+## 6. Como rodar e o que capturar
+
+### Versão atual
+
+Com o servidor e o Redis no ar (`iniciar.bat`), a partir de `vorcar.io/app`:
+
+```powershell
+cd vorcar.io\app
+uv run python attacks\mitm_bloqueado.py
 ```
 
-Como os scripts importam `from crypto.blowfish import ...`, rode-os **a partir de
-`vorcar.io/app/`** (que é onde o `crypto/` é visível), usando o ambiente `uv`:
+- Os personagens (gandalf, elrond, sauron) são criados na primeira execução;
+  as chaves ficam em `attacks/_demo_mitm/` (fora do git).
+- O script altera o `app.db` só durante cada cenário e restaura os dados.
+- O cenário 4 lê o `server_authority.pem` da mesma pasta, simulando o roubo.
 
-```bash
-cd vorcar.io/app
+### Versão vulnerável
+
+```powershell
+git worktree add ..\vorcar-v1 fa0a2a5
+cd ..\vorcar-v1\vorcar.io\app
+uv run uvicorn main:app --port 8000      # sem TLS; pare antes o servidor atual
+# em outro terminal, na mesma pasta:
+uv run python -m attacks.mitm_demo
 ```
-Para o **MITM (Forma A)**, você precisa do servidor e do Redis no ar (ver o
-tutorial de execução no `README.md`), porque o ataque conversa com os endpoints
-`/keys`. O `bitflip` e o `bruteforce` são autocontidos e rodam offline.
 
-> Lembrete: `*.pem`, `*.db` e `*.png` estão no `.gitignore`. Se o gráfico do
-> ataque 3 for exportado como `.png`, ele não será versionado — exporte também o
-> `.csv` ou mova o `.png` para fora do ignore se quiser commitá-lo.
+Ao terminar: `git worktree remove ..\vorcar-v1`.
+
+### O que capturar para o relatório
+
+1. **Antes:** a saída do `mitm_demo.py` com `iguais? True` e a mensagem lida por
+   Sauron. Mostra que o HMAC sozinho não basta.
+2. **Depois:** a saída do `mitm_bloqueado.py` (a tabela de 🛡️) e, ao lado, os
+   blocos `⛔` no terminal do servidor.
+3. **Cadeia de confiança:** o log `🏛️ [AUTORIDADE DO SERVIDOR]` no servidor e
+   `[AUTORIDADE DO SERVIDOR] chave obtida` / `[CONTATO NOVO] ... chaves
+   certificadas` no cliente.
+4. **Limite:** o cenário 4, com a conclusão de que a confiança foi transferida
+   para a autoridade e precisa ser protegida.
+5. **Navegador:** o banner "⛔ Certificado inválido" na conversa, com o envio
+   desabilitado, quando as chaves do contato forem adulteradas no banco.

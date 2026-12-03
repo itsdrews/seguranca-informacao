@@ -1,3 +1,14 @@
+"""
+mitm_demo.py - Ataque de Sauron contra a versão VULNERÁVEL (protocolo v1).
+
+Só funciona até o commit fa0a2a5, quando as chaves ainda não tinham autenticação.
+Na versão atual, rode attacks/mitm_bloqueado.py para ver as defesas barrando
+cada passo. Para reproduzir o ataque original:
+
+    git worktree add ../vorcar-v1 fa0a2a5
+    cd ../vorcar-v1/vorcar.io/app      # suba o servidor desta pasta, sem TLS
+    uv run python -m attacks.mitm_demo
+"""
 import base64
 import json
 

@@ -260,7 +260,9 @@ grupo, `/chat bob carol`. Arquivos locais de cada usuário (não versionados):
 **Histórico:** com criptografia ponta a ponta e sigilo futuro, o servidor não
 consegue devolver mensagens legíveis (as chaves de sessão deixam de existir).
 Por isso cada cliente guarda o próprio histórico: o CLI no arquivo acima e o
-navegador no IndexedDB, cifrado com AES-GCM por uma chave não exportável.
+navegador no IndexedDB, cifrado com AES-GCM por uma chave não exportável. O
+servidor **não guarda histórico**: só retém mensagens cifradas na fila off-line
+do Redis até a entrega. Assim ele não acumula o registro de quem falou com quem.
 
 Para provar a autoria de uma mensagem recebida (não-repúdio), qualquer pessoa
 pode rodar `uv run verificar_evidencia.py bob_evidencias.jsonl`.
@@ -311,14 +313,22 @@ via Web Crypto API, de modo que clientes web e CLI conversam entre si.
 
 ## Demonstrações de ataque (relatório)
 
-Três demonstrações de segurança foram planejadas para o relatório, cada uma
-explorando uma camada diferente do sistema:
+O ataque principal é o **Man-in-the-Middle na troca de chaves** (Sauron entre
+Gandalf e Elrond), mostrado em dois momentos:
 
-1. **Man-in-the-Middle na troca de chaves** — explora a ausência de autenticação
-   no depósito/consulta de chaves públicas.
+| Script | Versão | O que mostra |
+|---|---|---|
+| `attacks/mitm_demo.py` | vulnerável (commit `fa0a2a5`) | Sauron lê e repassa as mensagens sem ser notado |
+| `attacks/mitm_bloqueado.py` | atual | Cada tentativa barrada e qual defesa a barrou, além do limite do modelo (chave da autoridade roubada) |
 
-O guia de implementação (conceito, pontos do código, esqueleto da lógica e o que
-capturar) está em **[docs/DEMONSTRACOES_DE_ATAQUE.md](docs/DEMONSTRACOES_DE_ATAQUE.md)**.
+```powershell
+cd vorcar.io\app        # com o servidor e o Redis no ar
+uv run python attacks\mitm_bloqueado.py
+```
+
+O passo a passo (como reproduzir a versão vulnerável, os demais ataques
+testados e o que capturar para o relatório) está em
+**[docs/DEMONSTRACOES_DE_ATAQUE.md](docs/DEMONSTRACOES_DE_ATAQUE.md)**.
 
 ---
 
@@ -337,6 +347,7 @@ seguranca-informacao/
 │       ├── database.py        # SQLite (chaves públicas)
 │       ├── redis_client.py    # Fila de mensagens offline
 │       ├── security_log.py    # Logs de eventos de segurança
+│       ├── attacks/           # mitm_demo.py (versão vulnerável) e mitm_bloqueado.py (atual)
 │       ├── crypto/            # blowfish, hmac, protocol (formato do protocolo v2)
 │       └── routers/           # auth (desafio-resposta), keys, messages, websockets
 ├── frontend/                  # Frontend React + Vite
