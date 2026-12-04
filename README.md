@@ -389,5 +389,6 @@ seguranca-informacao/
 │       ├── services/          # api.ts, websocket.ts
 │       └── ...
 └── docs/
-    └── DEMONSTRACOES_DE_ATAQUE.md
+    ├── DEMONSTRACOES_DE_ATAQUE.md
+    └── relatorio/relatorio.tex  # Relatório (LaTeX); preencha a equipe no topo do arquivo
 ```

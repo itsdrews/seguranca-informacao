@@ -32,3 +32,7 @@ dump.rdb
 app.db.legado-*
 vorcar.io/app/attacks/_demo_mitm/
 vorcar.io/app/attacks/_demo_pilares/
+docs/relatorio/*.aux
+docs/relatorio/*.log
+docs/relatorio/*.out
+docs/relatorio/*.toc

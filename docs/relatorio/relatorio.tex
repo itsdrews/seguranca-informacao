@@ -1,0 +1,701 @@
+% =====================================================================
+%  Relatório — Chat com criptografia ponta a ponta e os pilares da
+%  segurança da informação
+%
+%  Compilar:  pdflatex relatorio.tex   (duas vezes, para o sumário)
+%  Overleaf:  envie este arquivo e compile com pdfLaTeX.
+% =====================================================================
+\documentclass[12pt,a4paper]{article}
+
+% ---------------------------------------------------------------------
+%  PREENCHA AQUI: dados da equipe e da disciplina
+% ---------------------------------------------------------------------
+\newcommand{\Instituicao}{[Nome da instituição]}
+\newcommand{\Curso}{[Curso]}
+\newcommand{\Disciplina}{Segurança da Informação}
+\newcommand{\Professor}{[Nome do(a) professor(a)]}
+\newcommand{\Cidade}{[Cidade]}
+\newcommand{\Data}{dezembro de 2026}
+% Uma linha por integrante:  Nome & Matrícula & Papel \\
+\newcommand{\Membros}{%
+  \textit{Nome completo do integrante 1} & \textit{Matrícula} & \textit{Papel} \\
+  \textit{Nome completo do integrante 2} & \textit{Matrícula} & \textit{Papel} \\
+  \textit{Nome completo do integrante 3} & \textit{Matrícula} & \textit{Papel} \\
+  \textit{Nome completo do integrante 4} & \textit{Matrícula} & \textit{Papel} \\
+}
+\newcommand{\Repositorio}{\url{https://github.com/itsdrews/seguranca-informacao}}
+% ---------------------------------------------------------------------
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[brazil]{babel}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage[a4paper,margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,tabularx,array}
+\usepackage{xcolor}
+\usepackage{fancyvrb}
+\usepackage{caption}
+\usepackage{float}
+\usepackage{enumitem}
+\usepackage{csquotes}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+
+\setlength{\parskip}{0.4em}
+\setlist{itemsep=0.15em,topsep=0.3em}
+\renewcommand{\arraystretch}{1.25}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\captionsetup{font=small,labelfont=bf}
+
+\definecolor{caixa}{RGB}{245,245,242}
+\definecolor{borda}{RGB}{160,160,160}
+\DefineVerbatimEnvironment{saida}{Verbatim}{fontsize=\footnotesize,frame=single,
+  rulecolor=\color{borda},framesep=2mm}
+\newcommand{\cod}[1]{\texttt{#1}}
+
+\tikzset{
+  caixa/.style={draw,rounded corners=2pt,fill=caixa,align=center,
+                minimum height=9mm,inner sep=4pt,font=\small},
+  seta/.style={-{Stealth[length=2.2mm]},thick},
+  rot/.style={font=\scriptsize,align=center}
+}
+
+\begin{document}
+
+% =====================================================================
+%  CAPA
+% =====================================================================
+\begin{titlepage}
+  \centering
+  {\large \Instituicao\\ \Curso\\ \Disciplina\par}
+  \vspace{3.2cm}
+  {\LARGE\bfseries Chat com criptografia ponta a ponta:\\[0.3em]
+   distribuição e gestão de chaves e os pilares\\[0.3em]
+   da segurança da informação\par}
+  \vspace{1.2cm}
+  {\large Relatório técnico\par}
+  \vspace{2cm}
+  \begin{tabularx}{\textwidth}{L l l}
+    \toprule
+    \textbf{Integrante} & \textbf{Matrícula} & \textbf{Papel} \\
+    \midrule
+    \Membros
+    \bottomrule
+  \end{tabularx}
+  \vfill
+  {Professor(a): \Professor\par}
+  \vspace{0.6cm}
+  {\Cidade, \Data\par}
+\end{titlepage}
+
+% =====================================================================
+%  RESUMO
+% =====================================================================
+\begin{abstract}
+\noindent
+Este relatório apresenta um sistema de mensagens com criptografia ponta a
+ponta em que o servidor cria a infraestrutura de chaves, distribui chaves
+públicas e entrega mensagens cifradas, sem jamais conhecer o conteúdo. O
+protocolo combina acordo de chaves X3DH simplificado sobre curvas P-256,
+derivação HKDF-SHA256, cifra Blowfish-CBC, autenticação de mensagens com
+HMAC-SHA256 no modelo cifrar-depois-autenticar, assinaturas ECDSA e
+transporte TLS. A autenticação do usuário perante o servidor é feita por
+desafio-resposta, e a autenticidade das chaves é garantida por certificados
+emitidos por uma autoridade do servidor. O texto avalia o sistema segundo os
+pilares confidencialidade, integridade, autenticação e disponibilidade (com
+o não-repúdio como complemento). Cada ação é acompanhada da evidência que a
+comprova e do local em que ela aparece, com base em scripts de demonstração
+que exercitam o cliente e o servidor reais. Confidencialidade e integridade
+são atendidas de ponta a ponta; a autenticação cobre usuário, servidor e
+chaves, ao custo de confiar na autoridade do servidor; a disponibilidade é
+analisada, mas não foi implementada.
+
+\medskip\noindent
+\textbf{Palavras-chave:} criptografia ponta a ponta; X3DH; HMAC; desafio-resposta;
+pilares da segurança.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% =====================================================================
+\section{Introdução}
+% =====================================================================
+
+O objetivo do trabalho é demonstrar e documentar, por meio dos registros da
+aplicação e de outras evidências visuais, como o servidor participa da
+distribuição e da gestão de chaves em um chat seguro, em conversas entre
+pares e em grupo. Quatro perguntas orientam a demonstração:
+\begin{enumerate}
+  \item Como as chaves são \textbf{criadas} e onde ficam?
+  \item Como as chaves são \textbf{compartilhadas} e como cada lado sabe que
+        recebeu a chave certa?
+  \item Quais \textbf{evidências} aparecem nos dois clientes de uma conversa?
+  \item Na \textbf{conversa em grupo}, as chaves ficam iguais? O segredo é novo?
+\end{enumerate}
+
+O relatório está organizado pelos pilares da segurança. Para cada pilar
+são descritas a ação tomada no sistema, a evidência que mostra que ela
+funciona e o local em que essa evidência aparece (terminal do servidor,
+terminal do cliente, console do navegador ou saída de um script de
+demonstração). O código está disponível em \Repositorio.
+
+% =====================================================================
+\section{Arquitetura}
+% =====================================================================
+
+O sistema tem cinco componentes (Figura~\ref{fig:arq}). O servidor, escrito em
+FastAPI, autentica usuários, guarda as chaves públicas em SQLite, mantém uma
+fila de mensagens para destinatários desconectados no Redis e repassa as
+mensagens cifradas por WebSocket. Há dois clientes interoperáveis, que
+implementam o mesmo protocolo: um de linha de comando (Python e
+PyCryptodome) e um no navegador (React e Web Crypto API). Toda a comunicação
+usa HTTPS e WSS com certificado emitido por uma autoridade local (mkcert).
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=12mm and 16mm]
+  \node[caixa,minimum width=34mm] (cli) {Cliente CLI\\(Python)};
+  \node[caixa,minimum width=34mm,below=of cli] (web) {Cliente navegador\\(React + Web Crypto)};
+  \node[caixa,minimum width=40mm,right=34mm of $(cli)!0.5!(web)$] (srv)
+       {Servidor FastAPI\\autenticação, chaves,\\autoridade, WebSocket};
+  \node[caixa,minimum width=28mm,right=18mm of srv,yshift=12mm] (db) {SQLite\\chaves públicas,\\certificados};
+  \node[caixa,minimum width=28mm,right=18mm of srv,yshift=-12mm] (redis) {Redis\\fila off-line,\\desafios, tokens};
+  \draw[seta,<->] (cli.east) -- (srv.west);
+  \draw[seta,<->] (web.east) -- (srv.west);
+  \node[rot,fill=white,inner sep=1pt] at ($(srv.west)!0.55!($(cli.east)!0.5!(web.east)$)$) {HTTPS\\WSS};
+  \draw[seta,<->] (srv.east) -- (db.west);
+  \draw[seta,<->] (srv.east) -- (redis.west);
+  \node[rot,below=2mm of web] {chaves privadas, segredos e histórico\\ficam só nos clientes};
+  \node[rot,below=2mm of redis] {só texto cifrado e\\chaves públicas};
+\end{tikzpicture}
+\caption{Componentes do sistema e o que cada um guarda.}
+\label{fig:arq}
+\end{figure}
+
+O servidor não guarda histórico de conversas: cada cliente mantém o seu, e
+no navegador ele fica cifrado com AES-GCM por uma chave não exportável. O
+servidor retém uma mensagem apenas enquanto o destinatário está
+desconectado, e somente na forma cifrada.
+
+% =====================================================================
+\section{Protocolo}
+% =====================================================================
+
+\subsection{Chaves de cada usuário}
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\textwidth}{l l L L}
+\toprule
+\textbf{Chave} & \textbf{Tipo} & \textbf{Uso} & \textbf{Ciclo de vida} \\
+\midrule
+IK (identidade)  & ECDH P-256  & Acordo de chaves (DH1, DH2) & Longo prazo; troca só com assinatura da anterior \\
+SK (assinatura)  & ECDSA P-256 & Login, cadastro, pré-chave, assinatura das mensagens & Longo prazo, junto com a IK \\
+SPK (pré-chave)  & ECDH P-256  & Acordo de chaves (DH1, DH3) & Nova a cada login; o cliente guarda as 3 últimas \\
+EK (efêmera)     & ECDH P-256  & Acordo de chaves (DH2, DH3) & Nova a cada sessão; só em memória \\
+Autoridade       & ECDSA P-256 & Certifica (nome, IK, SK) de cada usuário & Do servidor; longo prazo \\
+\bottomrule
+\end{tabularx}
+\caption{Chaves do sistema. As chaves privadas de usuário nunca saem do cliente.}
+\end{table}
+
+\subsection{Acordo de chaves e derivação}
+
+Para abrir uma sessão com o destinatário $B$, o remetente $A$ busca no
+servidor o pacote de chaves de $B$ (IK, SK, SPK e o certificado), confere o
+certificado e a assinatura da pré-chave e gera uma chave efêmera $EK_A$.
+Em seguida calcula três acordos Diffie-Hellman:
+\begin{gather*}
+  DH_1 = \mathrm{ECDH}(IK_A, SPK_B), \qquad DH_2 = \mathrm{ECDH}(EK_A, IK_B),\\
+  DH_3 = \mathrm{ECDH}(EK_A, SPK_B)
+\end{gather*}
+A concatenação passa pelo HKDF-SHA256, que produz duas chaves independentes
+de 16 bytes:
+\begin{align*}
+  K_{cifra} \,\|\, K_{mac} = \mathrm{HKDF}\big(&DH_1\|DH_2\|DH_3,\\
+  &\text{salt}=\mathrm{SHA256}(\text{\texttt{vorcar-e2e-v2}}),\\
+  &\text{info}=A\|B\|\text{spk\_id}\|EK_A\big)
+\end{align*}
+O destinatário refaz as mesmas operações com as próprias chaves privadas
+($IK_B$ e $SPK_B$) e com $EK_A$, que viaja no pacote. Os dois lados chegam ao
+mesmo segredo sem que ele trafegue.
+
+\subsection{Cifra, autenticação e formato do pacote}
+
+O conteúdo (texto, horário, identificador, grupo e assinatura ECDSA do
+remetente) é cifrado com Blowfish-CBC usando $K_{cifra}$ e um IV aleatório
+de 8 bytes. O HMAC-SHA256 é calculado depois, sobre o resultado
+(Seção~\ref{sec:integridade}). O pacote enviado ao servidor é:
+
+\begin{saida}
+{ "v": 2, "ctr": 7, "ek": "<EK pública>", "spk_id": 3,
+  "iv": "<8 bytes>", "ciphertext": "<Blowfish-CBC>", "tag": "<HMAC-SHA256>" }
+\end{saida}
+
+\subsection{O segredo é novo? E no grupo?}
+
+\begin{itemize}
+  \item \textbf{O segredo é novo a cada sessão.} A chave efêmera muda a cada
+        sessão e a pré-chave muda a cada login do destinatário. A
+        Seção~\ref{sec:conf} mostra três sessões com três segredos distintos.
+  \item \textbf{Dentro de uma sessão, as chaves são iguais nos dois lados.} O
+        fingerprint de $K_{cifra}$ é idêntico no remetente e no destinatário.
+  \item \textbf{No grupo não existe chave de grupo.} A mensagem é cifrada uma
+        vez para cada membro, com a sessão do par. Os segredos de
+        \emph{frodo$\to$sam} e \emph{frodo$\to$pippin} são diferentes. A
+        lista de membros e o identificador do grupo vão dentro da cifra, e o
+        identificador é derivado dos membros:
+        \cod{grp-} + SHA-256(membros ordenados)[:12].
+\end{itemize}
+
+% =====================================================================
+\section{Confidencialidade}
+\label{sec:conf}
+% =====================================================================
+
+Só os participantes de uma conversa conseguem ler as mensagens. O servidor
+transporta e guarda apenas texto cifrado e chaves públicas, e um segredo
+vazado não expõe as sessões seguintes nem as anteriores.
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\textwidth}{L L L}
+\toprule
+\textbf{Ação} & \textbf{Evidência} & \textbf{Onde aparece} \\
+\midrule
+Chaves privadas geradas e mantidas só no cliente & \cod{[1. CHAVE CRIADA]}; no navegador, chaves não exportáveis & Terminal do CLI; console do navegador \\
+Servidor distribui só chaves públicas & \cod{DISTRIBUIÇÃO DE CHAVES}; o \cod{app.db} não tem nenhuma chave privada & Terminal do servidor; \cod{confidencialidade\_\allowbreak demo.py} \\
+Segredo derivado nos dois lados sem trafegar & \cod{[3. CHAVE COMPARTILHADA]} com o mesmo fingerprint nos dois clientes & Clientes; script, cena 1 \\
+Conteúdo cifrado (Blowfish-CBC) & \cod{[4. CIFRANDO]}; o servidor exibe só tamanho e Base64 & Cliente; servidor \\
+Sigilo futuro (EK por sessão, SPK por login) & Fingerprints distintos por sessão; mensagem antiga gera \cod{[PRÉ-CHAVE n INDISPONÍVEL]} & Script, cenas 3 e 5 \\
+Servidor sem histórico; fila só até a entrega & \cod{MENSAGEM ENFILEIRADA} e \cod{DESCARGA DE FILA}; texto claro ausente da fila & Servidor; script, cena 2 \\
+Transporte TLS & TLS 1.3 com AES-256-GCM, certificado verificado & Script, cena 6 \\
+Histórico local cifrado (AES-GCM) & \cod{[HISTÓRICO LOCAL] restaurado} & Console do navegador \\
+\bottomrule
+\end{tabularx}
+\caption{Confidencialidade: ações, evidências e onde aparecem.}
+\end{table}
+
+A saída abaixo foi obtida com \cod{attacks/confidencialidade\_demo.py}
+contra o servidor real (com os marcadores gráficos substituídos por texto e algumas linhas abreviadas).
+
+\begin{saida}
+1) O segredo é o mesmo nos dois lados e nunca trafega
+   K_cifra calculada por frodo (remetente)   e56f:fc71:127a:d8c8
+   K_cifra calculada por sam (destinatário)  e56f:fc71:127a:d8c8
+
+2) Um curioso com acesso TOTAL ao servidor (Redis + app.db)
+   Fila do Redis 'messages:sam'              1 mensagem(ns)
+     ciphertext (Base64)                     RT9eApFZ296lC2IQHXiXyy/dza2oUWvm...
+     texto claro presente na fila?           NÃO
+   Chaves no app.db                          9 públicas, 0 privadas
+   Curioso tenta decifrar a fila             [BLOQUEADO] (sem chaves privadas)
+   sam volta e decifra                       "Encontro em Bri, na estalagem..."
+
+3) O segredo é NOVO a cada sessão (sigilo futuro)
+   Sessão A (primeira conversa)              frodo 4945:dd57:a7c5:d0b4 | sam idem
+   Sessão B (frodo reinicia: nova efêmera)   frodo 810a:75bc:608c:53bc | sam idem
+   Sessão C (sam faz login: nova pré-chave)  frodo c97c:be4a:ee01:b45d | sam idem
+   Segredos distintos entre as 3 sessões     3 de 3
+
+4) Grupo: não existe chave de grupo, cada par tem o seu segredo
+   frodo -> sam    (frodo | sam)         6896:ab27:1b43:4907 | 6896:ab27:1b43:4907
+   frodo -> pippin (frodo | pippin)      3c16:a94f:265b:bc05 | 3c16:a94f:265b:bc05
+
+5) Sigilo futuro: quem roubar as chaves de sam depois não lê o passado
+   Pacote antigo, 3 logins depois            [BLOQUEADO] (PRÉ-CHAVE 2 APAGADA)
+
+6) Transporte
+   Versão do TLS                             TLSv1.3
+   Suíte de cifras                           TLS_AES_256_GCM_SHA384
+\end{saida}
+
+\paragraph{Ressalvas.} O Blowfish, exigido pelo trabalho, tem bloco de
+64 bits e por isso um limite de volume de dados por chave (ataque Sweet32),
+irrelevante para o volume de um chat. Não há \emph{ratchet} por mensagem:
+uma $K_{cifra}$ vazada expõe a sessão inteira. Os arquivos locais do cliente
+de linha de comando (histórico e evidências) ficam em texto claro. O
+servidor ainda vê metadados (quem envia para quem, e quando).
+
+% =====================================================================
+\section{Integridade}
+\label{sec:integridade}
+% =====================================================================
+
+Qualquer alteração no pacote (um bit da cifra, o contador, a direção) é
+detectada antes de decifrar, porque o HMAC-SHA256 cobre todos os campos
+relevantes.
+
+\subsection{Como o HMAC mantém a integridade}
+
+\begin{enumerate}
+  \item Do mesmo segredo saem duas chaves independentes: $K_{cifra}$ para o
+        Blowfish e $K_{mac}$ para o HMAC.
+  \item O remetente cifra e só depois calcula a etiqueta sobre o resultado
+        (\emph{encrypt-then-MAC}, a composição recomendada por Bellare e
+        Namprempre):
+  \begin{align*}
+    \text{tag} = \mathrm{HMAC\text{-}SHA256}\big(K_{mac},\ &\text{rótulo}\,\|\,
+    \text{remetente}\,\|\,\text{destinatário}\,\|\\
+    &\text{ctr}\,\|\,EK\,\|\,\text{spk\_id}\,\|\,IV\,\|\,C\big)
+  \end{align*}
+  \item Cada campo entra com prefixo de tamanho, o que impede que dois pacotes
+        diferentes produzam a mesma entrada.
+  \item O destinatário recalcula a etiqueta usando o \textbf{próprio nome}
+        como destinatário e a compara com a recebida. Se não forem iguais, o
+        pacote é descartado sem ser decifrado.
+  \item Sem $K_{mac}$, um atacante não consegue produzir uma etiqueta válida
+        para um pacote alterado.
+  \item A verificação vem antes da decifração porque o CBC é maleável:
+        inverter um bit do IV inverte o mesmo bit do primeiro bloco do texto
+        claro.
+\end{enumerate}
+
+A primeira parte de \cod{attacks/integridade\_demo.py} mostra essa
+maleabilidade sem HMAC. A segunda envia pacotes pelo servidor real e os
+altera no caminho, como faria um servidor malicioso:
+
+\begin{saida}
+PARTE 1 - Sem HMAC: o CBC é maleável
+   Mensagem cifrada por frodo                   "R$100,00 para o Sam"
+   Atacante inverte 4 bits do IV                a3cecac35aa0850a -> a3cec2c35aa0850a
+   sam decifra (sem verificar integridade)      "R$900,00 para o Sam"
+
+PARTE 2 - Com HMAC-SHA256 (cifrar-depois-autenticar), pelo servidor real
+   Mensagem legítima                            [ACEITO]
+   A mesma manobra no IV (R$100 -> R$900)       [BLOQUEADO] (AUTENTICAÇÃO FALHOU)
+   1 bit invertido no texto cifrado             [BLOQUEADO] (AUTENTICAÇÃO FALHOU)
+   Cifra de outra mensagem com a tag da 1a      [BLOQUEADO] (AUTENTICAÇÃO FALHOU)
+   Contador alterado (+10)                      [BLOQUEADO] (AUTENTICAÇÃO FALHOU)
+   Replay: a mensagem legítima reenviada        [BLOQUEADO] (REPLAY REJEITADO)
+   Reflexão: pacote devolvido ao próprio frodo  [BLOQUEADO] (PRÉ-CHAVE AUSENTE)
+   ... a tag conferida na direção inversa       [BLOQUEADO] (HMAC não confere)
+   Grupo com lista de membros inconsistente     [BLOQUEADO] (GRUPO INVÁLIDO)
+\end{saida}
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\textwidth}{L L L}
+\toprule
+\textbf{Ação} & \textbf{Evidência} & \textbf{Onde aparece} \\
+\midrule
+HMAC verificado antes de decifrar & \cod{[5. DECIFRADO]} com \enquote{HMAC válido} e o contador & Cliente destinatário \\
+Adulteração da cifra ou do IV & \cod{[AUTENTICAÇÃO FALHOU]}; nada é decifrado & Cliente; script, parte 2 \\
+Direção no HMAC (anti-reflexão) & A etiqueta não confere na direção inversa & Script, parte 2 \\
+Contador por sessão (anti-replay) & \cod{[REPLAY REJEITADO]}; contadores persistidos & Cliente; script \\
+Membros do grupo dentro da cifra & \cod{[GRUPO INVÁLIDO]}; o servidor exibe o grupo como \enquote{dica não autenticada} & Cliente; servidor \\
+Assinaturas em cadastro, troca, pré-chave e certificado & \cod{[PRÉ-CHAVE INVÁLIDA]}, \cod{[CERTIFICADO INVÁLIDO]} & Clientes \\
+\bottomrule
+\end{tabularx}
+\caption{Integridade: ações, evidências e onde aparecem.}
+\end{table}
+
+\paragraph{Ressalva.} O HMAC garante a integridade \emph{desde que} o segredo
+compartilhado seja autêntico. Na versão vulnerável do sistema, um atacante no
+meio da conversa tinha a $K_{mac}$ de cada trecho, e o HMAC validava as
+mensagens repassadas (Seção~\ref{sec:ataques}). A integridade depende,
+portanto, da autenticação.
+
+% =====================================================================
+\section{Autenticação}
+\label{sec:aut}
+% =====================================================================
+
+A aplicação autentica três coisas distintas: o \textbf{usuário perante o
+servidor}, por desafio-resposta; o \textbf{servidor perante o cliente}, por
+TLS; e as \textbf{chaves de cada contato}, por certificado da autoridade do
+servidor.
+
+\subsection{Estratégia escolhida: desafio-resposta com ECDSA}
+
+\begin{enumerate}
+  \item O cliente pede um desafio; o servidor gera um nonce de 32 bytes, guarda
+        com validade de 60 s e o devolve.
+  \item O cliente assina \cod{vorcar-auth-v1 | usuário | nonce} com a SK.
+  \item O servidor verifica a assinatura com a SK pública cadastrada, apaga o
+        nonce (uso único) e emite um token de sessão aleatório com validade de
+        uma hora. Rotas HTTP e o WebSocket passam a exigir esse token, e a
+        identidade usada pelo servidor vem dele, nunca do nome informado pelo
+        cliente.
+\end{enumerate}
+
+\noindent Por que essa estratégia:
+\begin{itemize}
+  \item \textbf{Nada secreto trafega nem fica no servidor.} Com senha, o
+        servidor guarda um hash que pode vazar e ser atacado por força bruta;
+        aqui ele guarda só uma chave pública, inútil para se passar pelo
+        usuário.
+  \item \textbf{Resistência a replay:} o nonce é aleatório, expira em 60 s e
+        só pode ser usado uma vez.
+  \item \textbf{Separação de contexto:} o rótulo \cod{vorcar-auth-v1} impede
+        que uma assinatura feita para outro fim (cadastro, pré-chave) seja
+        aceita como login.
+  \item \textbf{Coerência com o restante do protocolo:} a chave que autentica
+        o usuário é a mesma que assina as mensagens, então quem entra no
+        sistema é quem escreve.
+  \item \textbf{Alternativas consideradas:} senha com hash (segredo
+        compartilhado, exposto se o banco vazar), TOTP (exige um segundo
+        segredo e um cadastro à parte) e certificado de cliente TLS (difícil
+        de distribuir no navegador).
+\end{itemize}
+
+\subsection{Autenticidade das chaves: autoridade do servidor}
+
+A cada cadastro ou troca de chaves, o servidor assina
+$(\text{nome}, IK, SK, \text{emitido\_em})$ com a chave da autoridade. O
+cliente obtém a chave da autoridade por HTTPS, com o certificado TLS
+verificado, e recusa qualquer chave de contato sem certificado válido. A
+Figura~\ref{fig:cadeia} mostra a cadeia de confiança.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=7mm]
+  \node[caixa,minimum width=30mm] (ca) {CA do mkcert\\(instalada na máquina)};
+  \node[caixa,minimum width=30mm,right=of ca] (tls) {Certificado TLS\\do servidor};
+  \node[caixa,minimum width=30mm,right=of tls] (aut) {Chave da\\autoridade};
+  \node[caixa,minimum width=30mm,right=of aut] (cert) {Certificado de\\(nome, IK, SK)};
+  \node[caixa,minimum width=30mm,below=9mm of cert] (spk) {Pré-chave assinada\\pela SK};
+  \draw[seta] (ca) -- (tls);
+  \draw[seta] (tls) -- (aut);
+  \draw[seta] (aut) -- (cert);
+  \draw[seta] (cert) -- (spk);
+  \node[rot,below=2mm of tls] {o cliente sabe que fala\\com o servidor certo};
+  \node[rot,left=4mm of spk] {X3DH com as chaves certas};
+\end{tikzpicture}
+\caption{Cadeia de confiança. Quebrar qualquer elo exige uma chave privada que o atacante não tem.}
+\label{fig:cadeia}
+\end{figure}
+
+A proposta inicial era fixar a primeira chave vista (\emph{trust on first
+use}) e comparar um número de segurança por outro canal. Ela foi substituída
+porque, na prática, os usuários não fazem a comparação e o primeiro contato
+continuava desprotegido. A autoridade cobre os dois casos automaticamente;
+a contrapartida é passar a confiar no servidor como autoridade certificadora.
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\textwidth}{L L L}
+\toprule
+\textbf{Ação} & \textbf{Evidência} & \textbf{Onde aparece} \\
+\midrule
+Desafio emitido e respondido & \cod{[DESAFIO EMITIDO]} e \cod{[AUTENTICADO]} & Servidor; cliente \\
+Login com a chave errada & \cod{AUTENTICAÇÃO FALHOU} (HTTP 401) & Servidor \\
+Token obrigatório & \cod{TOKEN RECUSADO}; WebSocket fechado com 4401; conexão duplicada com 4003 & Servidor; cliente \\
+Cadastro com prova de posse & \cod{CADASTRO DE CHAVES} com certificado emitido & Servidor \\
+Troca de chaves só pelo dono & \cod{TROCA DE CHAVES ACEITA} ou \cod{TROCA DE CHAVE RECUSADA}; tabela \cod{key\_history} & Servidor; banco \\
+Chaves do contato certificadas & \cod{[CONTATO NOVO] ... chaves certificadas}; \cod{[CERTIFICADO INVÁLIDO]}; aviso e envio bloqueado no navegador & Clientes \\
+Servidor autêntico & \cod{[TLS] ... servidor autenticado}; impostor recusado & CLI; \cod{mitm\_bloqueado.py} \\
+\bottomrule
+\end{tabularx}
+\caption{Autenticação: ações, evidências e onde aparecem.}
+\end{table}
+
+\paragraph{Ressalvas.} Quem obtiver a chave da autoridade
+(\cod{server\_authority.pem}) consegue certificar chaves falsas
+(Seção~\ref{sec:ataques}). O token de sessão é do tipo \emph{bearer}: quem o
+roubar age como o usuário até ele expirar, mas não lê mensagens. A
+identidade fica presa ao dispositivo, sem processo de recuperação.
+
+% =====================================================================
+\section{Disponibilidade}
+% =====================================================================
+
+A disponibilidade é o pilar menos atendido e, por decisão do grupo, foi
+tratada apenas como análise. A Tabela~\ref{tab:disp} resume o que foi
+resolvido como efeito das demais medidas, o que falta e o que seria
+necessário.
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\textwidth}{L l L L}
+\toprule
+\textbf{Ponto} & \textbf{Situação} & \textbf{Por que importa} & \textbf{O que seria necessário} \\
+\midrule
+Ocupar o nome de outro usuário, ler a fila dele ou desconectá-lo & Resolvido & Antes, qualquer um bloqueava a sessão de outro & --- \\
+Entrega a destinatários desconectados & Resolvido & A mensagem não se perde & --- \\
+Inundação de pedidos (desafio, WebSocket) & Falta & Esgota CPU e memória & Limite de taxa por IP e usuário \\
+Encher a fila de alguém & Falta & Memória do Redis sem limite & Teto de tamanho e expiração \\
+JSON inválido no WebSocket & Falta & Derruba a conexão de quem envia & Validar e descartar o quadro \\
+Pontos únicos de falha & Falta & Uma queda para o serviço & Réplicas, monitoramento, backup \\
+Sigilo futuro $\times$ disponibilidade & Conflito & Mensagem na fila durante 3 logins se perde & Pré-chaves de uso único \\
+Console do Windows congelando o servidor & Caso real & Falha operacional que derrubou os logins & Executar como serviço \\
+\bottomrule
+\end{tabularx}
+\caption{Disponibilidade: análise sem implementação.}
+\label{tab:disp}
+\end{table}
+
+A criptografia não garante disponibilidade. Ela depende de medidas de
+infraestrutura (limites, redundância, monitoramento) e, em alguns pontos,
+compete com os outros pilares.
+
+% =====================================================================
+\section{Não-repúdio}
+% =====================================================================
+
+O HMAC não prova autoria a terceiros, porque remetente e destinatário
+compartilham a mesma $K_{mac}$. Por isso cada mensagem também é assinada,
+dentro da cifra, com a chave ECDSA do remetente. O destinatário guarda o
+texto, a assinatura e a chave do remetente em
+\cod{<usuário>\_evidencias.jsonl}, e o programa
+\cod{verificar\_evidencia.py} permite que qualquer pessoa confira a autoria.
+A parte extra de \cod{integridade\_demo.py} mostra o destinatário forjando
+uma mensagem com HMAC válido; ela é recusada com
+\cod{[ASSINATURA INVÁLIDA]}.
+
+Mensageiros como o Signal evitam esse tipo de assinatura de propósito, para
+preservar a negação plausível do remetente; aqui ela é uma escolha de
+projeto. Há dois limites: o navegador não guarda evidências (só o cliente de
+linha de comando) e a validade da chave de assinatura depende da autoridade
+do servidor.
+
+% =====================================================================
+\section{Demonstrações de ataque}
+\label{sec:ataques}
+% =====================================================================
+
+O ataque central é o \emph{Man-in-the-Middle} na troca de chaves: Sauron
+tenta se colocar entre Gandalf e Elrond para ler as mensagens e
+repassá-las. Na versão vulnerável (commit \cod{fa0a2a5}), as chaves não eram
+autenticadas e o ataque funcionava:
+
+\begin{saida}
+[4] Prova de que Gandalf fechou sessão com SAURON, não com Elrond:
+    cipher_key do Gandalf : b12b73eb97b692a1856f487f...
+    cipher_key do Sauron  : b12b73eb97b692a1856f487f...
+    --> iguais? True
+[6] SAURON decifrou e leu: "Elrond, o exercito parte ao amanhecer..."
+[7] Elrond recebeu normalmente (HMAC valido!)
+\end{saida}
+
+Na versão atual, \cod{attacks/mitm\_bloqueado.py} repete cada tentativa:
+
+\begin{saida}
+1) Pela API
+   POST /keys/elrond sem token                        [BLOQUEADO] (HTTP 409)
+   POST /keys/elrond com o token do Sauron            [BLOQUEADO] (HTTP 403)
+   POST /keys/elrond/prekey com o token do Sauron     [BLOQUEADO] (HTTP 403)
+2) Servidor/banco comprometido
+   Chaves do Sauron no lugar das de Elrond            [BLOQUEADO] (CERT. INVÁLIDO)
+   ... + certificado assinado por OUTRA autoridade    [BLOQUEADO] (CERT. INVÁLIDO)
+   Chaves + certificado VÁLIDO do Sauron copiados     [BLOQUEADO] (CERT. INVÁLIDO)
+   Só a pré-chave de Elrond trocada pela do Sauron    [BLOQUEADO] (PRÉ-CHAVE INV.)
+3) Servidor impostor
+   Servidor com certificado autoassinado              [BLOQUEADO] (TLS recusado)
+4) LIMITE DO MODELO: chave da autoridade roubada
+   Chaves do Sauron certificadas com a chave ROUBADA  [FUNCIONOU]
+\end{saida}
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\textwidth}{L l L l}
+\toprule
+\textbf{Ataque} & \textbf{Resultado} & \textbf{Defesa} & \textbf{Pilar} \\
+\midrule
+MITM pela API & HTTP 409/403 & Token do dono e assinatura da chave antiga & Autenticação \\
+MITM com banco adulterado & Recusado & Certificado da autoridade & Autenticação \\
+Servidor impostor & TLS recusado & Certificado do mkcert & Autenticação \\
+Login sem a chave privada & HTTP 401 & Desafio-resposta & Autenticação \\
+Bit-flip, troca de cifra, contador & Descartado & HMAC antes de decifrar & Integridade \\
+Replay & Descartado & Contador no HMAC & Integridade \\
+Reflexão & Descartado & Direção no HMAC & Integridade \\
+Grupo inconsistente & Descartado & Membros dentro da cifra & Integridade \\
+Leitura pelo servidor (curioso) & Ilegível & Criptografia ponta a ponta & Confidencialidade \\
+Mensagem antiga após 3 logins & Ilegível & Sigilo futuro & Confidencialidade \\
+Forja pelo destinatário & Recusado & Assinatura ECDSA & Não-repúdio \\
+Chave da autoridade roubada & \textbf{Funciona} & Limite do modelo & Autenticação \\
+\bottomrule
+\end{tabularx}
+\caption{Resumo dos ataques executados contra a versão atual.}
+\end{table}
+
+% =====================================================================
+\section{Limitações e trabalhos futuros}
+% =====================================================================
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\textwidth}{L L L}
+\toprule
+\textbf{Limitação} & \textbf{Consequência} & \textbf{Trabalho futuro} \\
+\midrule
+Autoridade do servidor confiável & Quem tiver a chave da autoridade faz MITM sem ser notado & Chave em HSM, fora do servidor web; transparência de chaves; verificação manual opcional \\
+Sem \emph{ratchet} por mensagem & Uma $K_{cifra}$ vazada expõe a sessão & Double Ratchet \\
+Blowfish (bloco de 64 bits) & Limite de volume por chave & AES-GCM ou ChaCha20-Poly1305 \\
+Token \emph{bearer} de 1 h & Token roubado permite agir como o usuário & Validade menor; vínculo com a conexão \\
+Identidade presa ao dispositivo & Perder as chaves é perder o nome & Chave de recuperação \\
+Arquivos locais do CLI em texto claro & Acesso ao disco expõe histórico & Cifrar com a senha das chaves \\
+Disponibilidade & Ver Tabela~\ref{tab:disp} & Limites, filas com teto, redundância \\
+Metadados no servidor & Ele sabe quem fala com quem & Inerente a um servidor de entrega \\
+\bottomrule
+\end{tabularx}
+\caption{Limitações conhecidas e mitigações possíveis.}
+\end{table}
+
+% =====================================================================
+\section{Conclusão}
+% =====================================================================
+
+O sistema responde às perguntas da introdução. As chaves privadas são
+criadas e mantidas apenas nos clientes; o servidor distribui chaves públicas
+certificadas pela sua autoridade; os dois lados de cada conversa exibem o
+mesmo fingerprint de sessão, e esse segredo é novo a cada sessão; no grupo,
+cada par tem o próprio segredo. Quanto aos pilares: a
+\textbf{confidencialidade} e a \textbf{integridade} são garantidas de ponta a
+ponta, inclusive contra o próprio servidor; a \textbf{autenticação} cobre
+usuário, servidor e chaves, com a contrapartida de confiar na autoridade do
+servidor; a \textbf{disponibilidade} depende de medidas de infraestrutura que
+foram analisadas, mas não implementadas.
+
+% =====================================================================
+\begin{thebibliography}{9}
+% =====================================================================
+\bibitem{x3dh} MARLINSPIKE, M.; PERRIN, T. \emph{The X3DH Key Agreement
+  Protocol}. Signal, 2016.
+\bibitem{hkdf} KRAWCZYK, H.; ERONEN, P. \emph{RFC 5869: HMAC-based
+  Extract-and-Expand Key Derivation Function (HKDF)}. IETF, 2010.
+\bibitem{hmac} KRAWCZYK, H.; BELLARE, M.; CANETTI, R. \emph{RFC 2104: HMAC:
+  Keyed-Hashing for Message Authentication}. IETF, 1997.
+\bibitem{etm} BELLARE, M.; NAMPREMPRE, C. Authenticated Encryption: Relations
+  among Notions and Analysis of the Generic Composition Paradigm. In:
+  \emph{ASIACRYPT 2000}. Springer, 2000.
+\bibitem{blowfish} SCHNEIER, B. Description of a New Variable-Length Key,
+  64-Bit Block Cipher (Blowfish). In: \emph{Fast Software Encryption}.
+  Springer, 1994.
+\bibitem{sweet32} BHARGAVAN, K.; LEURENT, G. On the Practical (In-)Security of
+  64-bit Block Ciphers. In: \emph{ACM CCS}, 2016.
+\bibitem{fips186} NIST. \emph{FIPS 186-5: Digital Signature Standard (DSS)}.
+  2023.
+\bibitem{tls13} RESCORLA, E. \emph{RFC 8446: The Transport Layer Security
+  (TLS) Protocol Version 1.3}. IETF, 2018.
+\bibitem{stallings} STALLINGS, W. \emph{Criptografia e Segurança de Redes:
+  princípios e práticas}. São Paulo: Pearson.
+\end{thebibliography}
+
+% =====================================================================
+\appendix
+\section{Como reproduzir as evidências}
+% =====================================================================
+
+Com o Windows, o Docker e o mkcert instalados, execute como administrador,
+na raiz do repositório:
+
+\begin{saida}
+iniciar.bat -Clientes alice,bob
+
+cd vorcar.io\app
+uv run python attacks\confidencialidade_demo.py
+uv run python attacks\integridade_demo.py
+uv run python attacks\mitm_bloqueado.py
+uv run python verificar_evidencia.py bob_evidencias.jsonl
+\end{saida}
+
+O passo a passo completo, incluindo a reprodução da versão vulnerável, está
+em \cod{docs/DEMONSTRACOES\_DE\_ATAQUE.md}.
+
+\end{document}
