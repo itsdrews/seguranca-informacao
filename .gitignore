@@ -31,3 +31,4 @@ certs/
 dump.rdb
 app.db.legado-*
 vorcar.io/app/attacks/_demo_mitm/
+vorcar.io/app/attacks/_demo_pilares/

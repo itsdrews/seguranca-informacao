@@ -311,23 +311,56 @@ via Web Crypto API, de modo que clientes web e CLI conversam entre si.
 
 ---
 
-## Demonstrações de ataque (relatório)
+## Demonstrações e testes de segurança (relatório)
 
-O ataque principal é o **Man-in-the-Middle na troca de chaves** (Sauron entre
-Gandalf e Elrond), mostrado em dois momentos:
+Scripts em `vorcar.io/app/attacks/` que usam o **cliente e o servidor reais**
+para provar cada pilar. Cada linha de resultado mostra 🛡️ BLOQUEADO (ataque
+barrado), ✅ ACEITO (caso legítimo) ou ⚠️ (o esperado não aconteceu) e, entre
+parênteses, o log `⛔` que o cliente vítima registrou.
 
-| Script | Versão | O que mostra |
+| Script | Pilar | O que mostra |
 |---|---|---|
-| `attacks/mitm_demo.py` | vulnerável (commit `fa0a2a5`) | Sauron lê e repassa as mensagens sem ser notado |
-| `attacks/mitm_bloqueado.py` | atual | Cada tentativa barrada e qual defesa a barrou, além do limite do modelo (chave da autoridade roubada) |
+| `confidencialidade_demo.py` | Confidencialidade | Segredo igual nos dois lados sem trafegar; o que um curioso com acesso total ao servidor vê (fila do Redis só com cifra, `app.db` só com chaves públicas, nenhuma chave privada); segredo novo a cada sessão; um segredo por par no grupo; sigilo futuro; versão do TLS e suíte negociadas |
+| `integridade_demo.py` | Integridade | Sem HMAC, o CBC é maleável ("R$100,00" vira "R$900,00"); com HMAC, bit-flip, troca de cifra, contador alterado, replay, reflexão e grupo inconsistente são descartados; extra: o HMAC não prova autoria, a assinatura ECDSA prova |
+| `mitm_bloqueado.py` | Autenticação | Ataque Man-in-the-Middle de Sauron: pela API, pelo banco adulterado, por servidor impostor; e o limite do modelo (chave da autoridade roubada) |
+| `mitm_demo.py` | Autenticação (antes) | O mesmo ataque funcionando na versão vulnerável (commit `fa0a2a5`) |
 
 ```powershell
-cd vorcar.io\app        # com o servidor e o Redis no ar
+cd vorcar.io\app        # com o servidor e o Redis no ar (iniciar.bat)
+uv run python attacks\confidencialidade_demo.py
+uv run python attacks\integridade_demo.py
 uv run python attacks\mitm_bloqueado.py
 ```
 
-O passo a passo (como reproduzir a versão vulnerável, os demais ataques
-testados e o que capturar para o relatório) está em
+- Os personagens (frodo, sam e pippin; gandalf, elrond e sauron no MITM) são
+  criados na primeira execução. As chaves ficam em `attacks/_demo_pilares/` e
+  `attacks/_demo_mitm/`, fora do git, e os scripts podem ser rodados quantas
+  vezes quiser.
+- As mensagens das demos passam pelo servidor de verdade (`/messages/send` e
+  `/messages/pending`), então também aparecem no terminal do servidor.
+- O `mitm_bloqueado.py` altera o `app.db` durante cada cenário e restaura os dados.
+- Para começar do zero, apague essas duas pastas e os usuários correspondentes
+  (ou o `app.db` inteiro).
+
+Resultado esperado (resumo):
+
+| Teste | Resultado |
+|---|---|
+| K_cifra no remetente e no destinatário | mesmo fingerprint |
+| Texto claro na fila do Redis / chaves privadas no `app.db` | não / 0 |
+| Curioso decifra a mensagem da fila | 🛡️ `⛔ [PRÉ-CHAVE n INDISPONÍVEL]` |
+| Segredos distintos em 3 sessões | 3 de 3 |
+| Mensagem antiga após 3 logins do destinatário | 🛡️ `⛔ [PRÉ-CHAVE n INDISPONÍVEL]` |
+| Manobra no IV / bit-flip / troca de cifra / contador | 🛡️ `⛔ [AUTENTICAÇÃO FALHOU]` |
+| Replay | 🛡️ `⛔ [REPLAY REJEITADO]` |
+| Reflexão (e a tag na direção inversa) | 🛡️ pré-chave ausente / HMAC não confere |
+| Grupo inconsistente | 🛡️ `⛔ [GRUPO INVÁLIDO]` |
+| Mensagem forjada pelo destinatário | 🛡️ `⛔ [ASSINATURA INVÁLIDA]` |
+| MITM pela API / banco / servidor impostor | 🛡️ HTTP 409/403, `⛔ [CERTIFICADO INVÁLIDO]`, TLS recusado |
+| MITM com a chave da autoridade roubada | ⚠️ funciona (limite do modelo) |
+
+O passo a passo (versão vulnerável, demais ataques, disponibilidade e o que
+capturar para o relatório) está em
 **[docs/DEMONSTRACOES_DE_ATAQUE.md](docs/DEMONSTRACOES_DE_ATAQUE.md)**.
 
 ---
@@ -347,7 +380,7 @@ seguranca-informacao/
 │       ├── database.py        # SQLite (chaves públicas)
 │       ├── redis_client.py    # Fila de mensagens offline
 │       ├── security_log.py    # Logs de eventos de segurança
-│       ├── attacks/           # mitm_demo.py (versão vulnerável) e mitm_bloqueado.py (atual)
+│       ├── attacks/           # demos dos pilares: confidencialidade, integridade e MITM
 │       ├── crypto/            # blowfish, hmac, protocol (formato do protocolo v2)
 │       └── routers/           # auth (desafio-resposta), keys, messages, websockets
 ├── frontend/                  # Frontend React + Vite

@@ -171,7 +171,8 @@ TLS, a da autoridade ou a SK de Elrond.
 
 Todos foram executados contra a versão atual (CLI e navegador) e estão
 **bloqueados**. O log citado é o que aparece no cliente vítima (`⛔`) ou no
-servidor.
+servidor. Os de confidencialidade e integridade podem ser reproduzidos com
+`attacks/confidencialidade_demo.py` e `attacks/integridade_demo.py` (seção 6).
 
 | Ataque | Como foi feito | Resultado / log | Pilar |
 |---|---|---|---|
@@ -182,17 +183,17 @@ servidor.
 | Adulterar a cifra (bit-flip) | Trocar 1 bit do texto cifrado | `⛔ [AUTENTICAÇÃO FALHOU]`: HMAC não confere, nada é decifrado | Integridade |
 | Alterar o contador | Mudar `ctr` no pacote | `⛔ [AUTENTICAÇÃO FALHOU]`: o contador está no HMAC | Integridade |
 | Replay | Reenviar um pacote já entregue | `⛔ [REPLAY REJEITADO]` | Integridade |
-| Reflexão | Devolver ao remetente o pacote que ele mandou | `⛔ [AUTENTICAÇÃO FALHOU]`: a direção está no HMAC | Integridade |
+| Troca de cifra | Cifra de uma mensagem com a tag de outra | `⛔ [AUTENTICAÇÃO FALHOU]` | Integridade |
+| Reflexão | Devolver ao remetente o pacote que ele mandou | Recusado: a pré-chave citada não é dele; e a tag não confere na direção inversa, mesmo com a K_mac correta | Integridade |
 | Grupo forjado | Pacote com lista de membros que não bate com o id | `⛔ [GRUPO INVÁLIDO]` | Integridade |
 | Mensagem forjada pelo destinatário | Bob cria uma "mensagem de Alice" com a chave de sessão | `⛔ [ASSINATURA INVÁLIDA]`: falta a assinatura ECDSA de Alice | Autenticação / não-repúdio |
 | Evidência adulterada | Editar `bob_evidencias.jsonl` | `verificar_evidencia.py` marca ❌ | Não-repúdio |
 | Pré-chave antiga (após 3 logins do destinatário) | Mensagem cifrada com pré-chave descartada | `⛔ [PRÉ-CHAVE INDISPONÍVEL]` (sigilo futuro) | Confidencialidade |
 | Espionar a rede | Capturar o tráfego entre cliente e servidor | Só bytes cifrados pelo TLS; o token não aparece | Confidencialidade |
 
-**Experimento sugerido (maleabilidade do CBC):** desligar a verificação do HMAC
-numa cópia do cliente e inverter bits do IV para transformar `"R$100"` em
-`"R$900"` sem conhecer a chave. Mostra por que o HMAC é verificado **antes** de
-decifrar.
+**Maleabilidade do CBC (parte 1 do `integridade_demo.py`):** sem HMAC, inverter
+4 bits do IV transforma `"R$100,00 para o Sam"` em `"R$900,00 para o Sam"` sem
+conhecer a chave. Com HMAC, a mesma manobra é descartada antes de decifrar.
 
 ---
 
@@ -237,11 +238,14 @@ Com o servidor e o Redis no ar (`iniciar.bat`), a partir de `vorcar.io/app`:
 
 ```powershell
 cd vorcar.io\app
-uv run python attacks\mitm_bloqueado.py
+uv run python attacks\confidencialidade_demo.py   # pilar confidencialidade
+uv run python attacks\integridade_demo.py         # pilar integridade
+uv run python attacks\mitm_bloqueado.py           # pilar autenticação (MITM)
 ```
 
-- Os personagens (gandalf, elrond, sauron) são criados na primeira execução;
-  as chaves ficam em `attacks/_demo_mitm/` (fora do git).
+- Os personagens são criados na primeira execução: frodo, sam e pippin
+  (`attacks/_demo_pilares/`) e gandalf, elrond e sauron (`attacks/_demo_mitm/`),
+  ambos fora do git.
 - O script altera o `app.db` só durante cada cenário e restaura os dados.
 - O cenário 4 lê o `server_authority.pem` da mesma pasta, simulando o roubo.
 
@@ -258,6 +262,9 @@ uv run python -m attacks.mitm_demo
 Ao terminar: `git worktree remove ..\vorcar-v1`.
 
 ### O que capturar para o relatório
+
+0. **Confidencialidade e integridade:** a saída completa dos dois scripts. Ela
+   já está organizada em cenas numeradas, cada uma com o resultado.
 
 1. **Antes:** a saída do `mitm_demo.py` com `iguais? True` e a mensagem lida por
    Sauron. Mostra que o HMAC sozinho não basta.
